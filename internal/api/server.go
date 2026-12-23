@@ -15,6 +15,7 @@ import (
 	"github.com/henrikrexed/semconv-proxy/internal/health"
 	"github.com/henrikrexed/semconv-proxy/internal/metrics"
 	"github.com/henrikrexed/semconv-proxy/internal/semconv"
+	"github.com/henrikrexed/semconv-proxy/internal/suggest"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -29,6 +30,7 @@ type Server struct {
 	m          *metrics.Metrics
 	semconv    *semconv.Registry
 	drift      *drift.Engine
+	suggest    *suggest.Engine
 	ready      bool
 }
 
@@ -61,6 +63,7 @@ func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Track
 	mux.HandleFunc("/api/v1/semconv/community/", s.handleCommunityEntry)
 	mux.HandleFunc("/api/v1/semconv/compare", s.handleCompare)
 	mux.HandleFunc("/api/v1/drift/events", s.handleDriftEvents)
+	mux.HandleFunc("/api/v1/suggestions", s.handleSuggestions)
 	mux.HandleFunc("/api/v1/builder/seed", s.handleBuilderSeed)
 	mux.HandleFunc("/api/v1/builder/generate", s.handleBuilderGenerate)
 	mux.HandleFunc("/api/v1/builder/policy-templates", s.handleBuilderPolicyTemplates)
@@ -96,6 +99,12 @@ func (s *Server) Registry() *semconv.Registry {
 // SetDrift wires the drift engine whose event history the drift endpoint serves.
 func (s *Server) SetDrift(engine *drift.Engine) {
 	s.drift = engine
+}
+
+// SetSuggest wires the heuristic suggestion engine the suggestions endpoint
+// evaluates on demand.
+func (s *Server) SetSuggest(engine *suggest.Engine) {
+	s.suggest = engine
 }
 
 func (s *Server) Start(ctx context.Context) error {
