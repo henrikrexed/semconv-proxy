@@ -102,17 +102,23 @@ func collectMetricDataPointAttrs(m pmetric.Metric, dedup map[string]ExtractedAtt
 	case pmetric.MetricTypeGauge:
 		dps := m.Gauge().DataPoints()
 		for i := 0; i < dps.Len(); i++ {
-			collectAttrs(dps.At(i).Attributes(), "metric", dedup, vals, allAttrs)
+			dp := dps.At(i)
+			collectAttrs(dp.Attributes(), "metric", dedup, vals, allAttrs)
+			collectExemplarAttrs(dp.Exemplars(), dedup, vals, allAttrs)
 		}
 	case pmetric.MetricTypeSum:
 		dps := m.Sum().DataPoints()
 		for i := 0; i < dps.Len(); i++ {
-			collectAttrs(dps.At(i).Attributes(), "metric", dedup, vals, allAttrs)
+			dp := dps.At(i)
+			collectAttrs(dp.Attributes(), "metric", dedup, vals, allAttrs)
+			collectExemplarAttrs(dp.Exemplars(), dedup, vals, allAttrs)
 		}
 	case pmetric.MetricTypeHistogram:
 		dps := m.Histogram().DataPoints()
 		for i := 0; i < dps.Len(); i++ {
-			collectAttrs(dps.At(i).Attributes(), "metric", dedup, vals, allAttrs)
+			dp := dps.At(i)
+			collectAttrs(dp.Attributes(), "metric", dedup, vals, allAttrs)
+			collectExemplarAttrs(dp.Exemplars(), dedup, vals, allAttrs)
 		}
 	case pmetric.MetricTypeSummary:
 		dps := m.Summary().DataPoints()
@@ -122,8 +128,19 @@ func collectMetricDataPointAttrs(m pmetric.Metric, dedup map[string]ExtractedAtt
 	case pmetric.MetricTypeExponentialHistogram:
 		dps := m.ExponentialHistogram().DataPoints()
 		for i := 0; i < dps.Len(); i++ {
-			collectAttrs(dps.At(i).Attributes(), "metric", dedup, vals, allAttrs)
+			dp := dps.At(i)
+			collectAttrs(dp.Attributes(), "metric", dedup, vals, allAttrs)
+			collectExemplarAttrs(dp.Exemplars(), dedup, vals, allAttrs)
 		}
+	}
+}
+
+// collectExemplarAttrs folds an exemplar's filtered attributes into the
+// dictionary. These are the labels dropped during aggregation (commonly
+// trace/span correlation), which are otherwise invisible to the proxy.
+func collectExemplarAttrs(ex pmetric.ExemplarSlice, dedup map[string]ExtractedAttr, vals map[attribKey]struct{}, allAttrs *[]ExtractedAttr) {
+	for i := 0; i < ex.Len(); i++ {
+		collectAttrs(ex.At(i).FilteredAttributes(), "metric", dedup, vals, allAttrs)
 	}
 }
 
@@ -150,6 +167,19 @@ func (e *Extractor) extractTraces(data []byte) ([]ExtractedAttr, error) {
 			for k := 0; k < ss.Spans().Len(); k++ {
 				span := ss.Spans().At(k)
 				collectAttrs(span.Attributes(), "trace", dedup, vals, &allAttrs)
+
+				// Span events carry their own attributes (e.g. the exception.*
+				// set on an "exception" event); span links carry correlation
+				// attributes. Both are first-class semconv surfaces, so fold them
+				// into the dictionary too.
+				events := span.Events()
+				for ei := 0; ei < events.Len(); ei++ {
+					collectAttrs(events.At(ei).Attributes(), "trace", dedup, vals, &allAttrs)
+				}
+				links := span.Links()
+				for li := 0; li < links.Len(); li++ {
+					collectAttrs(links.At(li).Attributes(), "trace", dedup, vals, &allAttrs)
+				}
 			}
 		}
 	}
@@ -180,6 +210,13 @@ func (e *Extractor) extractLogs(data []byte) ([]ExtractedAttr, error) {
 			for k := 0; k < sl.LogRecords().Len(); k++ {
 				record := sl.LogRecords().At(k)
 				collectAttrs(record.Attributes(), "log", dedup, vals, &allAttrs)
+
+				// Structured logs frequently carry their semantic fields in a map
+				// body rather than in record attributes; surface those top-level
+				// keys so the dictionary reflects what the log actually emits.
+				if body := record.Body(); body.Type() == pcommon.ValueTypeMap {
+					collectAttrs(body.Map(), "log", dedup, vals, &allAttrs)
+				}
 			}
 		}
 	}

@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
 	"github.com/henrikrexed/semconv-proxy/internal/semconv"
@@ -10,12 +9,14 @@ import (
 
 // Compare classification buckets. Each observed attribute lands in exactly one,
 // evaluated in this priority order: a name miss wins over everything, then
-// deprecation, then a type mismatch, otherwise it matched cleanly.
+// deprecation, then a type mismatch, otherwise it matched cleanly. These mirror
+// the shared semconv classifier so the compare endpoint and the drift engine
+// speak the same vocabulary.
 const (
-	classMatched       = "matched"
-	classTypeMismatch  = "type-mismatch"
-	classDeprecated    = "deprecated"
-	classNotInRegistry = "not-in-registry"
+	classMatched       = semconv.ClassMatched
+	classTypeMismatch  = semconv.ClassTypeMismatch
+	classDeprecated    = semconv.ClassDeprecated
+	classNotInRegistry = semconv.ClassNotInRegistry
 )
 
 // compareClasses fixes the bucket order so the response (and the UI) is stable.
@@ -110,51 +111,9 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 }
 
 // classifyAttribute resolves an observed attribute into a compare bucket and,
-// when the attribute exists in the registry, returns the matched item.
+// when the attribute exists in the registry, returns the matched item. It
+// delegates to the shared semconv classifier so compare and drift never drift
+// apart.
 func (s *Server) classifyAttribute(e *dictionary.AttributeEntry) (string, semconv.Item, bool) {
-	item, ok := s.semconv.Get("attribute:" + e.Name)
-	if !ok {
-		return classNotInRegistry, semconv.Item{}, false
-	}
-	if item.Deprecated != nil {
-		return classDeprecated, item, true
-	}
-	if typesConflict(e.Type, item.ValueType) {
-		return classTypeMismatch, item, true
-	}
-	return classMatched, item, true
-}
-
-// typesConflict reports whether an observed scalar type contradicts the
-// registry's declared value type. It is deliberately conservative: a conflict
-// is only reported when both sides resolve to a known, differing scalar.
-// Indeterminate types (empty, enum without a scalar mapping, maps, slices,
-// templates) never produce a mismatch, so we don't cry wolf on shapes we can't
-// reliably compare in this MVP.
-func typesConflict(telemetry, registry string) bool {
-	t := canonicalScalar(telemetry)
-	r := canonicalScalar(registry)
-	if t == "" || r == "" {
-		return false
-	}
-	return t != r
-}
-
-// canonicalScalar maps both telemetry- and registry-side type labels onto a
-// shared scalar vocabulary, returning "" for anything not confidently scalar.
-func canonicalScalar(t string) string {
-	t = strings.ToLower(strings.TrimSpace(t))
-	t = strings.TrimSuffix(t, "[]") // compare arrays by element type
-	switch t {
-	case "string", "enum": // enum members are strings on the wire
-		return "string"
-	case "int":
-		return "int"
-	case "double":
-		return "double"
-	case "bool", "boolean":
-		return "bool"
-	default:
-		return ""
-	}
+	return s.semconv.Classify(e.Name, e.Type)
 }
