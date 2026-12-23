@@ -38,6 +38,28 @@ type Config struct {
 	SuggestHighCardUtil      float64 `mapstructure:"suggest-high-card-util"`
 
 	BackendInsecure bool `mapstructure:"backend-insecure"`
+
+	Enforcement EnforcementConfig `mapstructure:"enforcement"`
+}
+
+// EnforcementConfig is the opt-in active-enforcement stage (WS0 design,
+// docs/architecture/enforcement-stage.md). Enabled defaults to false so the
+// proxy stays byte-for-byte transparent for observation-only users.
+type EnforcementConfig struct {
+	Enabled      bool                         `mapstructure:"enabled"`
+	Mode         string                       `mapstructure:"mode"`           // observe | enforce
+	FailOpen     bool                         `mapstructure:"fail-open"`      // default true
+	Timeout      time.Duration                `mapstructure:"timeout"`        // per-signal eval deadline (backstop)
+	MaxBodyBytes int                          `mapstructure:"max-body-bytes"` // 0 = no limit
+	Cardinality  CardinalityEnforcementConfig `mapstructure:"cardinality"`
+}
+
+// CardinalityEnforcementConfig configures the WS4a cardinality policy.
+type CardinalityEnforcementConfig struct {
+	Action        string           `mapstructure:"action"`         // drop | sample
+	DefaultBudget int64            `mapstructure:"default-budget"` // 0 = only explicitly-budgeted attrs
+	SampleRate    float64          `mapstructure:"sample-rate"`    // fraction of rogue values to keep (sample action)
+	Budgets       map[string]int64 `mapstructure:"budgets"`        // per-attribute distinct-value budgets
 }
 
 func Default() *Config {
@@ -64,6 +86,15 @@ func Default() *Config {
 		SuggestHighCardUtil:      0.8,
 
 		BackendInsecure: true,
+		Enforcement: EnforcementConfig{
+			Enabled:  false,
+			Mode:     "observe",
+			FailOpen: true,
+			Timeout:  10 * time.Millisecond,
+			Cardinality: CardinalityEnforcementConfig{
+				Action: "drop",
+			},
+		},
 	}
 }
 
@@ -91,6 +122,34 @@ func (c *Config) Validate() error {
 	}
 	if c.PerAttrCap <= 0 {
 		return fmt.Errorf("config: per-attr-cap must be positive, got %d", c.PerAttrCap)
+	}
+	if err := c.Enforcement.validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validate checks the enforcement block only when it is enabled, so a disabled
+// stage (the default) never blocks startup regardless of its other fields.
+func (e *EnforcementConfig) validate() error {
+	if !e.Enabled {
+		return nil
+	}
+	switch e.Mode {
+	case "", "observe", "enforce":
+	default:
+		return fmt.Errorf("config: enforcement.mode must be observe or enforce, got %q", e.Mode)
+	}
+	if e.Timeout < 0 {
+		return fmt.Errorf("config: enforcement.timeout must not be negative, got %s", e.Timeout)
+	}
+	switch e.Cardinality.Action {
+	case "", "drop", "sample":
+	default:
+		return fmt.Errorf("config: enforcement.cardinality.action must be drop or sample, got %q", e.Cardinality.Action)
+	}
+	if r := e.Cardinality.SampleRate; r < 0 || r > 1 {
+		return fmt.Errorf("config: enforcement.cardinality.sample-rate must be in [0,1], got %v", r)
 	}
 	return nil
 }
@@ -150,6 +209,15 @@ var envKeys = map[string]string{
 	"SEMCONV_PROXY_API_PORT":         "api-port",
 	"SEMCONV_PROXY_LOG_LEVEL":        "log-level",
 	"SEMCONV_PROXY_DATA_DIR":         "data-dir",
+
+	"SEMCONV_PROXY_ENFORCEMENT_ENABLED":                    "enforcement.enabled",
+	"SEMCONV_PROXY_ENFORCEMENT_MODE":                       "enforcement.mode",
+	"SEMCONV_PROXY_ENFORCEMENT_FAIL_OPEN":                  "enforcement.fail-open",
+	"SEMCONV_PROXY_ENFORCEMENT_TIMEOUT":                    "enforcement.timeout",
+	"SEMCONV_PROXY_ENFORCEMENT_MAX_BODY_BYTES":             "enforcement.max-body-bytes",
+	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_ACTION":         "enforcement.cardinality.action",
+	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_DEFAULT_BUDGET": "enforcement.cardinality.default-budget",
+	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_SAMPLE_RATE":    "enforcement.cardinality.sample-rate",
 }
 
 // ApplyEnv overlays any set SEMCONV_PROXY_* environment variables onto cfg.

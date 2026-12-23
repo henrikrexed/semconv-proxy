@@ -15,6 +15,7 @@ import (
 	"github.com/henrikrexed/semconv-proxy/internal/config"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
 	"github.com/henrikrexed/semconv-proxy/internal/drift"
+	"github.com/henrikrexed/semconv-proxy/internal/enforcement"
 	"github.com/henrikrexed/semconv-proxy/internal/export"
 	"github.com/henrikrexed/semconv-proxy/internal/exporter"
 	"github.com/henrikrexed/semconv-proxy/internal/health"
@@ -174,6 +175,31 @@ func run(cmd *cobra.Command, args []string) error {
 	fwd := exporter.NewWithMetrics(cfg.BackendEndpoint, cfg.BackendInsecure, logger, m)
 	recv := receiver.NewWithMetrics(cfg.OTLPHTTPPort, cfg.OTLPGRPCPort, fwd, ringBuf, logger, m)
 
+	// Opt-in enforcement stage (WS4a). When disabled (default) the receiver
+	// keeps its transparent raw-bytes fast path and the engine is never built.
+	if cfg.Enforcement.Enabled {
+		cardPolicy := enforcement.NewCardinalityPolicy(tracker, enforcement.CardinalityPolicyConfig{
+			Budgets:       cfg.Enforcement.Cardinality.Budgets,
+			DefaultBudget: cfg.Enforcement.Cardinality.DefaultBudget,
+			Action:        enforcement.CardinalityAction(cfg.Enforcement.Cardinality.Action),
+			SampleRate:    cfg.Enforcement.Cardinality.SampleRate,
+		})
+		engine := enforcement.NewEngine(enforcement.Options{
+			Enabled:      true,
+			Mode:         enforcement.Mode(cfg.Enforcement.Mode),
+			FailOpen:     cfg.Enforcement.FailOpen,
+			Timeout:      cfg.Enforcement.Timeout,
+			MaxBodyBytes: cfg.Enforcement.MaxBodyBytes,
+		}, enforcementExtractor{extractor}, []enforcement.Policy{cardPolicy}, m, logger)
+		recv.SetEnforcer(engine)
+		logger.Info("enforcement stage enabled",
+			"mode", cfg.Enforcement.Mode,
+			"fail_open", cfg.Enforcement.FailOpen,
+			"cardinality_action", cfg.Enforcement.Cardinality.Action,
+			"healthy", engine.Healthy(),
+		)
+	}
+
 	apiServer := api.NewServer(cfg.APIPort, dict, tracker, weaverExporter, logger, healthAgg, registry, m)
 
 	// The drift engine reuses the API server's loaded registry so the embedded
@@ -291,6 +317,25 @@ shutdown:
 
 	slog.Info("semconv-proxy stopped")
 	return nil
+}
+
+// enforcementExtractor adapts the analysis extractor to the enforcement
+// Extractor interface, reusing the same OTLP decode the analysis path uses so
+// enforcement sees exactly the attributes the proxy observes.
+type enforcementExtractor struct {
+	e *analysis.Extractor
+}
+
+func (a enforcementExtractor) Attributes(sig enforcement.SignalType, data []byte) ([]enforcement.Attribute, error) {
+	res, err := a.e.ExtractFromData(string(sig), data)
+	if err != nil {
+		return nil, err
+	}
+	attrs := make([]enforcement.Attribute, 0, len(res.CardinalityAttrs))
+	for _, ea := range res.CardinalityAttrs {
+		attrs = append(attrs, enforcement.Attribute{Name: ea.Name, Value: ea.Value, Type: ea.Type})
+	}
+	return attrs, nil
 }
 
 type lifecycleFunc struct {

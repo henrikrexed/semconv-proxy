@@ -376,3 +376,91 @@ func containsStr(s, substr string) bool {
 	}
 	return false
 }
+
+func TestDefaultEnforcementDisabled(t *testing.T) {
+	cfg := Default()
+	if cfg.Enforcement.Enabled {
+		t.Error("Default enforcement must be disabled (transparent default)")
+	}
+	if cfg.Enforcement.Mode != "observe" {
+		t.Errorf("Default enforcement mode = %q, want observe", cfg.Enforcement.Mode)
+	}
+	if !cfg.Enforcement.FailOpen {
+		t.Error("Default enforcement must be fail-open")
+	}
+	if cfg.Enforcement.Timeout != 10*time.Millisecond {
+		t.Errorf("Default enforcement timeout = %v, want 10ms", cfg.Enforcement.Timeout)
+	}
+	if cfg.Enforcement.Cardinality.Action != "drop" {
+		t.Errorf("Default cardinality action = %q, want drop", cfg.Enforcement.Cardinality.Action)
+	}
+}
+
+func TestValidateEnforcement(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{"disabled ignores bad fields", func(c *Config) {
+			c.Enforcement = EnforcementConfig{Enabled: false, Mode: "bogus"}
+		}, false},
+		{"enabled valid", func(c *Config) {
+			c.Enforcement = EnforcementConfig{Enabled: true, Mode: "enforce", FailOpen: true,
+				Cardinality: CardinalityEnforcementConfig{Action: "sample", SampleRate: 0.5}}
+		}, false},
+		{"bad mode", func(c *Config) {
+			c.Enforcement = EnforcementConfig{Enabled: true, Mode: "bogus"}
+		}, true},
+		{"bad action", func(c *Config) {
+			c.Enforcement = EnforcementConfig{Enabled: true, Mode: "enforce",
+				Cardinality: CardinalityEnforcementConfig{Action: "nuke"}}
+		}, true},
+		{"sample rate too high", func(c *Config) {
+			c.Enforcement = EnforcementConfig{Enabled: true, Mode: "enforce",
+				Cardinality: CardinalityEnforcementConfig{Action: "sample", SampleRate: 1.5}}
+		}, true},
+		{"negative timeout", func(c *Config) {
+			c.Enforcement = EnforcementConfig{Enabled: true, Mode: "enforce", Timeout: -1}
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.BackendEndpoint = "backend:4317"
+			tt.mutate(cfg)
+			err := cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestApplyEnvEnforcement(t *testing.T) {
+	t.Setenv("SEMCONV_PROXY_ENFORCEMENT_ENABLED", "true")
+	t.Setenv("SEMCONV_PROXY_ENFORCEMENT_MODE", "enforce")
+	t.Setenv("SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_ACTION", "sample")
+	t.Setenv("SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_SAMPLE_RATE", "0.25")
+
+	cfg := Default()
+	if err := ApplyEnv(cfg); err != nil {
+		t.Fatalf("ApplyEnv error: %v", err)
+	}
+	if !cfg.Enforcement.Enabled {
+		t.Error("enforcement.enabled not overlaid from env")
+	}
+	if cfg.Enforcement.Mode != "enforce" {
+		t.Errorf("enforcement.mode = %q, want enforce", cfg.Enforcement.Mode)
+	}
+	if cfg.Enforcement.Cardinality.Action != "sample" {
+		t.Errorf("cardinality.action = %q, want sample", cfg.Enforcement.Cardinality.Action)
+	}
+	if cfg.Enforcement.Cardinality.SampleRate != 0.25 {
+		t.Errorf("cardinality.sample-rate = %v, want 0.25", cfg.Enforcement.Cardinality.SampleRate)
+	}
+	// Unset fields keep their defaults (overlay semantics).
+	if !cfg.Enforcement.FailOpen {
+		t.Error("enforcement.fail-open default (true) was clobbered")
+	}
+}
