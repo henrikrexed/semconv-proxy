@@ -10,6 +10,7 @@ import (
 
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
+	"github.com/henrikrexed/semconv-proxy/internal/drift"
 	"github.com/henrikrexed/semconv-proxy/internal/export"
 	"github.com/henrikrexed/semconv-proxy/internal/health"
 	"github.com/henrikrexed/semconv-proxy/internal/metrics"
@@ -27,6 +28,7 @@ type Server struct {
 	healthAgg  *health.Aggregator
 	m          *metrics.Metrics
 	semconv    *semconv.Registry
+	drift      *drift.Engine
 	ready      bool
 }
 
@@ -58,6 +60,7 @@ func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Track
 	mux.HandleFunc("/api/v1/semconv/community", s.handleCommunitySearch)
 	mux.HandleFunc("/api/v1/semconv/community/", s.handleCommunityEntry)
 	mux.HandleFunc("/api/v1/semconv/compare", s.handleCompare)
+	mux.HandleFunc("/api/v1/drift/events", s.handleDriftEvents)
 	mux.HandleFunc("/api/v1/builder/seed", s.handleBuilderSeed)
 	mux.HandleFunc("/api/v1/builder/generate", s.handleBuilderGenerate)
 	mux.HandleFunc("/api/v1/builder/policy-templates", s.handleBuilderPolicyTemplates)
@@ -81,6 +84,18 @@ func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Track
 
 func (s *Server) SetMetrics(m *metrics.Metrics) {
 	s.m = m
+}
+
+// Registry returns the loaded semantic-convention registry (nil if it failed to
+// load), so callers can share the single loaded copy — e.g. to build the drift
+// engine without loading the embedded snapshot twice.
+func (s *Server) Registry() *semconv.Registry {
+	return s.semconv
+}
+
+// SetDrift wires the drift engine whose event history the drift endpoint serves.
+func (s *Server) SetDrift(engine *drift.Engine) {
+	s.drift = engine
 }
 
 func (s *Server) Start(ctx context.Context) error {

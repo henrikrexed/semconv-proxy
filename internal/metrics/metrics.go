@@ -28,6 +28,26 @@ type Metrics struct {
 
 	CardinalityHighAttrs  prometheus.Gauge
 	CardinalityBudgetUtil prometheus.Gauge
+
+	DriftEvents     *prometheus.CounterVec
+	DriftScansTotal prometheus.Counter
+}
+
+// RecordDriftEvent increments the per-type drift event counter. Safe on a nil
+// receiver so callers need not guard.
+func (m *Metrics) RecordDriftEvent(eventType string) {
+	if m == nil || m.DriftEvents == nil {
+		return
+	}
+	m.DriftEvents.WithLabelValues(eventType).Inc()
+}
+
+// RecordDriftScan increments the drift scan counter. Safe on a nil receiver.
+func (m *Metrics) RecordDriftScan() {
+	if m == nil || m.DriftScansTotal == nil {
+		return
+	}
+	m.DriftScansTotal.Inc()
 }
 
 func New(registry *prometheus.Registry) *Metrics {
@@ -124,6 +144,17 @@ func New(registry *prometheus.Registry) *Metrics {
 			Namespace: ns,
 			Name:      "cardinality_budget_utilization",
 			Help:      "Cardinality budget utilization percentage",
+		}),
+
+		DriftEvents: factory.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns,
+			Name:      "drift_events_total",
+			Help:      "Total convention-drift events emitted, by type",
+		}, []string{"type"}),
+		DriftScansTotal: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: ns,
+			Name:      "drift_scans_total",
+			Help:      "Total drift-engine scans performed",
 		}),
 	}
 }

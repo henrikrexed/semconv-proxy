@@ -84,6 +84,23 @@ func (d *Dictionary) Delete(name string) bool {
 	return deleted
 }
 
+// SetClassification records the semantic classification of an attribute under
+// the owning shard's lock, so it is safe to call concurrently with the ingest
+// path that mutates the same entry. It reports whether the attribute existed.
+// A nil class clears the field.
+func (d *Dictionary) SetClassification(name string, class *string) bool {
+	idx := d.shardIndex(name)
+	s := d.shards[idx]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.entries[name]
+	if !ok {
+		return false
+	}
+	e.Classification = class
+	return true
+}
+
 func (d *Dictionary) List(filter *Filter) []*AttributeEntry {
 	var all []*AttributeEntry
 	for _, s := range d.shards {

@@ -14,6 +14,7 @@ import (
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
 	"github.com/henrikrexed/semconv-proxy/internal/config"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
+	"github.com/henrikrexed/semconv-proxy/internal/drift"
 	"github.com/henrikrexed/semconv-proxy/internal/export"
 	"github.com/henrikrexed/semconv-proxy/internal/exporter"
 	"github.com/henrikrexed/semconv-proxy/internal/health"
@@ -55,6 +56,8 @@ func main() {
 	cmd.Flags().IntVar(&cfg.ShardCount, "shard-count", cfg.ShardCount, "dictionary shard count")
 	cmd.Flags().IntVar(&cfg.GlobalBudget, "global-budget", cfg.GlobalBudget, "global attribute budget")
 	cmd.Flags().IntVar(&cfg.PerAttrCap, "per-attr-cap", cfg.PerAttrCap, "per-attribute cardinality cap")
+	cmd.Flags().DurationVar(&cfg.DriftInterval, "drift-interval", cfg.DriftInterval, "drift engine scan interval")
+	cmd.Flags().IntVar(&cfg.DriftBufferSize, "drift-buffer-size", cfg.DriftBufferSize, "drift event ring buffer capacity")
 	cmd.Flags().BoolVar(&cfg.BackendInsecure, "backend-insecure", cfg.BackendInsecure, "use insecure connection for backend")
 
 	// Precedence (lowest to highest): defaults < config file < env < explicit flags,
@@ -170,6 +173,11 @@ func run(cmd *cobra.Command, args []string) error {
 
 	apiServer := api.NewServer(cfg.APIPort, dict, tracker, weaverExporter, logger, healthAgg, registry, m)
 
+	// The drift engine reuses the API server's loaded registry so the embedded
+	// snapshot isn't parsed twice. It is nil-safe when the registry failed to load.
+	driftEngine := drift.NewEngine(dict, apiServer.Registry(), drift.NewEventStore(cfg.DriftBufferSize), logger, m)
+	apiServer.SetDrift(driftEngine)
+
 	coordinator := lifecycle.NewCoordinator(logger, cfg.ShutdownTimeout)
 
 	coordinator.Add(&lifecycleFunc{
@@ -232,6 +240,7 @@ func run(cmd *cobra.Command, args []string) error {
 
 	go startTTLSweeper(ctx, dict, persister, cfg, m)
 	go startMetricsUpdater(ctx, dict, tracker, ringBuf, m)
+	go startDriftScanner(ctx, driftEngine, cfg)
 
 	slog.Info("semconv-proxy started successfully")
 
@@ -339,6 +348,30 @@ func startTTLSweeper(ctx context.Context, dict *dictionary.Dictionary, persister
 					persister.DeleteByName(name)
 				}
 			}
+		}
+	}
+}
+
+// startDriftScanner seeds the drift baseline from whatever the dictionary holds
+// at startup (restored from disk or already observed), then rescans on each
+// interval. The seed scan classifies and records state silently so the first
+// interval reports genuine change rather than the startup snapshot.
+func startDriftScanner(ctx context.Context, engine *drift.Engine, cfg *config.Config) {
+	interval := cfg.DriftInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+
+	engine.Scan(time.Now())
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			engine.Scan(now)
 		}
 	}
 }

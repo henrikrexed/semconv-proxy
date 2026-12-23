@@ -31,6 +31,9 @@ type Config struct {
 	PersistBatchSize int           `mapstructure:"persist-batch-size"`
 	ShutdownTimeout  time.Duration `mapstructure:"shutdown-timeout"`
 
+	DriftInterval   time.Duration `mapstructure:"drift-interval"`
+	DriftBufferSize int           `mapstructure:"drift-buffer-size"`
+
 	BackendInsecure bool `mapstructure:"backend-insecure"`
 }
 
@@ -51,6 +54,8 @@ func Default() *Config {
 		PersistInterval:  100 * time.Millisecond,
 		PersistBatchSize: 1000,
 		ShutdownTimeout:  30 * time.Second,
+		DriftInterval:    time.Minute,
+		DriftBufferSize:  1000,
 		BackendInsecure:  true,
 	}
 }

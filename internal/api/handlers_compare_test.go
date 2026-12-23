@@ -289,8 +289,8 @@ func TestTypesConflict(t *testing.T) {
 		{"double", "int", true},
 	}
 	for _, c := range cases {
-		if got := typesConflict(c.telemetry, c.registry); got != c.want {
-			t.Errorf("typesConflict(%q,%q) = %v, want %v", c.telemetry, c.registry, got, c.want)
+		if got := semconv.TypesConflict(c.telemetry, c.registry); got != c.want {
+			t.Errorf("TypesConflict(%q,%q) = %v, want %v", c.telemetry, c.registry, got, c.want)
 		}
 	}
 }
