@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
@@ -32,6 +33,21 @@ type Server struct {
 	drift      *drift.Engine
 	suggest    *suggest.Engine
 	ready      bool
+
+	// weaverBin is the resolved weaver binary for the in-proxy validation loop,
+	// memoized on first use via weaverOnce. An empty string means validation is
+	// gated off (no binary available) and /builder/validate returns 503.
+	weaverOnce sync.Once
+	weaverBin  string
+}
+
+// weaverBinary resolves and memoizes the weaver binary path. Resolution (env /
+// PATH / bundled walk-up) runs once; subsequent calls return the cached value.
+func (s *Server) weaverBinary() string {
+	s.weaverOnce.Do(func() {
+		s.weaverBin = export.LocateWeaver()
+	})
+	return s.weaverBin
 }
 
 func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Tracker, exporter *export.WeaverExporter, logger *slog.Logger, healthAgg *health.Aggregator, registry *prometheus.Registry, m *metrics.Metrics) *Server {
@@ -68,6 +84,8 @@ func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Track
 	mux.HandleFunc("/api/v1/builder/generate", s.handleBuilderGenerate)
 	mux.HandleFunc("/api/v1/builder/policy-templates", s.handleBuilderPolicyTemplates)
 	mux.HandleFunc("/api/v1/builder/export.zip", s.handleBuilderExportZip)
+	mux.HandleFunc("/api/v1/builder/pipeline", s.handleBuilderPipeline)
+	mux.HandleFunc("/api/v1/builder/validate", s.handleBuilderValidate)
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))

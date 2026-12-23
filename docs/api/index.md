@@ -24,6 +24,8 @@ http://<proxy-host>:8080
 | `/api/v1/builder/policy-templates` | GET | Builder policy-check catalog |
 | `/api/v1/builder/generate` | POST | Emit a Weaver registry file set from Builder state |
 | `/api/v1/builder/export.zip` | POST | Bundle the generated registry as a zip |
+| `/api/v1/builder/pipeline` | POST | Emit a Collector pipeline config from suggestion-derived transforms |
+| `/api/v1/builder/validate` | POST | Run the in-proxy `weaver registry check` validation loop (gated) |
 | `/healthz` | GET | Liveness probe |
 | `/readyz` | GET | Readiness probe |
 | `/metrics` | GET | Prometheus metrics |
