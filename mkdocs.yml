@@ -87,6 +87,7 @@ nav:
       - api/index.md
       - Dictionary API: api/dictionary.md
       - Community SemConv API: api/community.md
+      - Pipeline Suggestions API: api/suggestions.md
       - Builder & Compare API: api/builder.md
       - Health & Readiness: api/health.md
       - Metrics: api/metrics.md

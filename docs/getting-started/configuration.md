@@ -22,6 +22,8 @@ SemConv Proxy supports three configuration methods, listed in priority order (hi
 | Shard count | `--shard-count` | — | `64` |
 | Global attribute budget | `--global-budget` | — | `10000` |
 | Per-attribute cap | `--per-attr-cap` | — | `1000` |
+| Suggestion high-cardinality threshold | `--suggest-high-card-threshold` | — | `1000` |
+| Suggestion high-cardinality utilization | `--suggest-high-card-util` | — | `0.8` |
 | Backend insecure | `--backend-insecure` | — | `true` |
 
 ## Required Settings

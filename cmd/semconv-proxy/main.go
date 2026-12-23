@@ -22,6 +22,7 @@ import (
 	"github.com/henrikrexed/semconv-proxy/internal/metrics"
 	"github.com/henrikrexed/semconv-proxy/internal/receiver"
 	"github.com/henrikrexed/semconv-proxy/internal/storage"
+	"github.com/henrikrexed/semconv-proxy/internal/suggest"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 )
@@ -58,6 +59,8 @@ func main() {
 	cmd.Flags().IntVar(&cfg.PerAttrCap, "per-attr-cap", cfg.PerAttrCap, "per-attribute cardinality cap")
 	cmd.Flags().DurationVar(&cfg.DriftInterval, "drift-interval", cfg.DriftInterval, "drift engine scan interval")
 	cmd.Flags().IntVar(&cfg.DriftBufferSize, "drift-buffer-size", cfg.DriftBufferSize, "drift event ring buffer capacity")
+	cmd.Flags().Int64Var(&cfg.SuggestHighCardThreshold, "suggest-high-card-threshold", cfg.SuggestHighCardThreshold, "absolute cardinality at which the suggestion engine flags an attribute as high-cardinality")
+	cmd.Flags().Float64Var(&cfg.SuggestHighCardUtil, "suggest-high-card-util", cfg.SuggestHighCardUtil, "fraction (0..1) of the per-attribute cap at which the suggestion engine flags high cardinality")
 	cmd.Flags().BoolVar(&cfg.BackendInsecure, "backend-insecure", cfg.BackendInsecure, "use insecure connection for backend")
 
 	// Precedence (lowest to highest): defaults < config file < env < explicit flags,
@@ -177,6 +180,17 @@ func run(cmd *cobra.Command, args []string) error {
 	// snapshot isn't parsed twice. It is nil-safe when the registry failed to load.
 	driftEngine := drift.NewEngine(dict, apiServer.Registry(), drift.NewEventStore(cfg.DriftBufferSize), logger, m)
 	apiServer.SetDrift(driftEngine)
+
+	// The suggestion engine recommends pipeline actions (drop/aggregate/redact/
+	// flag/rename) from the same observed telemetry: the dictionary, the live
+	// cardinality profile and the shared registry. It is read-only and evaluated
+	// on demand by the /api/v1/suggestions endpoint.
+	suggestEngine := suggest.NewEngine(dict, apiServer.Registry(), tracker, suggest.Config{
+		HighCardinalityThreshold: cfg.SuggestHighCardThreshold,
+		HighCardinalityUtilPct:   cfg.SuggestHighCardUtil,
+		PerAttrCap:               cfg.PerAttrCap,
+	})
+	apiServer.SetSuggest(suggestEngine)
 
 	coordinator := lifecycle.NewCoordinator(logger, cfg.ShutdownTimeout)
 

@@ -34,6 +34,9 @@ type Config struct {
 	DriftInterval   time.Duration `mapstructure:"drift-interval"`
 	DriftBufferSize int           `mapstructure:"drift-buffer-size"`
 
+	SuggestHighCardThreshold int64   `mapstructure:"suggest-high-card-threshold"`
+	SuggestHighCardUtil      float64 `mapstructure:"suggest-high-card-util"`
+
 	BackendInsecure bool `mapstructure:"backend-insecure"`
 }
 
@@ -56,7 +59,11 @@ func Default() *Config {
 		ShutdownTimeout:  30 * time.Second,
 		DriftInterval:    time.Minute,
 		DriftBufferSize:  1000,
-		BackendInsecure:  true,
+
+		SuggestHighCardThreshold: 1000,
+		SuggestHighCardUtil:      0.8,
+
+		BackendInsecure: true,
 	}
 }
 

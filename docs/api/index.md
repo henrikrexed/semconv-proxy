@@ -17,6 +17,7 @@ http://<proxy-host>:8080
 | `/api/v1/semconv/community` | GET | Search the official OTel semantic-convention registry |
 | `/api/v1/semconv/community/:key` | GET | Get a single registry item by key |
 | `/api/v1/semconv/compare` | GET | Bucket live telemetry against the registry |
+| `/api/v1/suggestions` | GET | Heuristic pipeline recommendations (drop/aggregate/redact/flag/rename) |
 | `/api/v1/cardinality` | GET | Budget utilization and high-cardinality attributes |
 | `/api/v1/export` | GET | Export as Weaver YAML (one-shot) |
 | `/api/v1/builder/seed` | GET | Seed the Weaver Asset Builder definitions table |
@@ -31,6 +32,7 @@ http://<proxy-host>:8080
 
 - [Dictionary API](dictionary.md) — query and browse discovered conventions
 - [Community SemConv API](community.md) — search the official OTel registry snapshot
+- [Pipeline Suggestions API](suggestions.md) — heuristic drop/aggregate/redact/flag recommendations
 - [Builder & Compare API](builder.md) — Weaver Asset Builder + telemetry/registry comparison
 - [Health & Readiness](health.md) — Kubernetes probe endpoints
 - [Metrics](metrics.md) — self-observability Prometheus metrics
