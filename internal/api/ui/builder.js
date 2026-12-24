@@ -31,6 +31,66 @@ function chipFor(crossRef) {
   return CROSS_REF[crossRef] || { label: crossRef || "?", badge: "" };
 }
 
+// Pipeline action → status-chip badge class, reusing the shared badge palette.
+// These mirror the WS3 suggest-engine action vocabulary (drop|aggregate|redact|
+// rename|flag). flag is advisory only and is not emitted as a transform.
+const ACTION_BADGE = {
+  drop: "deprecated",
+  aggregate: "development",
+  redact: "deprecated",
+  rename: "release_candidate",
+  flag: "stable",
+};
+// Actions that produce a collector transform (flag is review-only, so excluded).
+const TRANSFORM_ACTIONS = new Set(["drop", "aggregate", "redact", "rename"]);
+
+// suggestionToStep shapes one /api/v1/suggestions card into the pipeline step
+// model. Transformable suggestions start selected; a rename pre-fills its target
+// from the registry replacement key when the engine supplied one.
+function suggestionToStep(sug, i) {
+  const transform = TRANSFORM_ACTIONS.has(sug.action);
+  return {
+    key: "p" + i,
+    attribute: sug.attribute,
+    action: sug.action,
+    signalTypes: sug.signal_types || [],
+    renameTo: sug.action === "rename" ? sug.registry_key || "" : "",
+    title: sug.title || "",
+    rationale: sug.rationale || "",
+    severity: sug.severity || "",
+    rule: sug.rule || "",
+    transform,
+    selected: transform,
+  };
+}
+
+// buildPipelineSpec turns the selected transform steps into the PipelineSpec the
+// /builder/pipeline endpoint consumes. flag/unselected steps are dropped.
+function buildPipelineSpec(steps) {
+  return {
+    steps: steps
+      .filter((s) => s.selected && TRANSFORM_ACTIONS.has(s.action))
+      .map((s) => ({
+        attribute: s.attribute,
+        action: s.action,
+        signal_types: s.signalTypes.length ? s.signalTypes : undefined,
+        rename_to: s.action === "rename" ? s.renameTo || undefined : undefined,
+      })),
+  };
+}
+
+function downloadText(name, content) {
+  const blob = new Blob([content], { type: "text/yaml" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 async function getJSON(url) {
   const r = await fetch(url);
   if (!r.ok) throw new Error(r.status + " " + r.statusText);
@@ -346,7 +406,40 @@ function TreeNode({ node, files }) {
   `;
 }
 
-function Preview({ files, error, loading, onDownloadZip }) {
+// ValidationResults renders the outcome of the in-proxy validate loop: the gated
+// notice when weaver is unavailable, an error, or weaver's pass/fail verdict plus
+// per-finding diagnostics.
+function ValidationResults({ validation }) {
+  if (!validation) return null;
+  if (validation.loading) return html`<p class="bld-muted">Running <code>weaver registry check</code>…</p>`;
+  if (validation.gated) {
+    return html`<p class="bld-muted bld-validate-gated">
+      In-proxy validation is not enabled on this deployment. The generated assets are still valid and downloadable;
+      run <code>weaver registry check</code> in your own pipeline, or set <code>WEAVER_BIN</code> to enable the live loop.
+    </p>`;
+  }
+  if (validation.error) return html`<p class="bld-error">${validation.error}</p>`;
+  const res = validation.result;
+  if (!res) return null;
+  const findings = res.findings || [];
+  return html`
+    <div class="bld-validate-result">
+      <p class=${res.ok ? "bld-validate-ok" : "bld-validate-fail"}>
+        ${res.ok ? "✓ weaver registry check passed" : "✗ weaver registry check reported issues"}
+        <span class="bld-muted"> (exit ${res.exit_code}, ${findings.length} finding${findings.length === 1 ? "" : "s"})</span>
+      </p>
+      ${findings.length
+        ? html`<ul class="bld-validate-list">
+            ${findings.map(
+              (f, i) => html`<li key=${i}><span class=${"badge " + (f.severity === "error" ? "deprecated" : "development")}>${f.severity || "?"}</span> ${f.message}</li>`
+            )}
+          </ul>`
+        : null}
+    </div>
+  `;
+}
+
+function Preview({ files, error, loading, onDownloadZip, onValidate, validation }) {
   const paths = Object.keys(files);
   const tree = buildTree(files);
   const hasFiles = paths.length > 0;
@@ -354,11 +447,17 @@ function Preview({ files, error, loading, onDownloadZip }) {
     <div class="bld-preview">
       <div class="bld-preview-head">
         <h3>Generated registry ${loading ? html`<span class="bld-muted">· generating…</span>` : null}</h3>
+        ${onValidate
+          ? html`<button class="bld-btn bld-btn-sm" disabled=${!hasFiles || (validation && validation.loading)} onClick=${onValidate} title="Run weaver registry check against the generated registry">
+              Validate
+            </button>`
+          : null}
         <button class="bld-btn bld-btn-sm" disabled=${!hasFiles} onClick=${onDownloadZip} title="Download the whole registry as a zip">
           Download all (.zip)
         </button>
       </div>
       ${error ? html`<p class="bld-error">${error}</p>` : null}
+      <${ValidationResults} validation=${validation} />
       ${!hasFiles && !error
         ? html`<p class="bld-muted">Set a valid schema URL to preview the generated registry.</p>`
         : html`<${TreeNode} node=${tree} files=${files} />`}
@@ -612,6 +711,154 @@ function ConfigPanel({ config, setConfig, signalTypes }) {
   `;
 }
 
+// PipelineStepCard renders one suggestion as a toggleable collector-pipeline
+// step: include checkbox, action badge, attribute, rationale, and (for rename)
+// an editable target. flag steps are shown but cannot be selected — they are
+// human-review markers with no transform.
+function PipelineStepCard({ step, onUpdate }) {
+  const badge = ACTION_BADGE[step.action] || "";
+  const toggleable = TRANSFORM_ACTIONS.has(step.action);
+  return html`
+    <div class=${"bld-check-card bld-pipe-step" + (step.selected ? " selected" : "")}>
+      <div class="bld-check-head">
+        <label class="bld-check">
+          <input
+            type="checkbox"
+            checked=${step.selected}
+            disabled=${!toggleable}
+            onChange=${(e) => onUpdate({ ...step, selected: e.target.checked })}
+          />
+          <code>${step.attribute}</code>
+        </label>
+        <span class=${"badge " + badge} title="recommended pipeline action">${step.action}</span>
+        ${step.severity ? html`<span class="bld-muted">${step.severity}</span>` : null}
+        ${step.signalTypes.map((s) => html`<span class="badge" key=${s}>${s}</span>`)}
+      </div>
+      ${step.rationale ? html`<p class="bld-muted">${step.rationale}</p>` : null}
+      ${step.action === "rename"
+        ? html`
+            <label class="bld-field">
+              <span>Rename to</span>
+              <input
+                placeholder="target.attribute.name"
+                value=${step.renameTo}
+                onInput=${(e) => onUpdate({ ...step, renameTo: e.target.value })}
+              />
+            </label>
+          `
+        : null}
+      ${step.action === "flag"
+        ? html`<p class="bld-muted"><em>Review-only — flagged for a human decision, emits no transform.</em></p>`
+        : null}
+    </div>
+  `;
+}
+
+// PipelinePanel is the WS2 pipeline surface: it seeds collector-pipeline steps
+// from the WS3 suggestion engine (/api/v1/suggestions), lets the user toggle and
+// tune them, and renders a live OpenTelemetry Collector config fragment
+// (/api/v1/builder/pipeline) — no hand-written YAML. Scoped to transforms over
+// captured conventions (drop/aggregate/redact/rename).
+function PipelinePanel() {
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [steps, setSteps] = useState([]);
+  const [summary, setSummary] = useState({});
+  const [config, setConfig] = useState("");
+  const [genError, setGenError] = useState("");
+  const debounceRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getJSON("/api/v1/suggestions")
+      .then((data) => {
+        if (cancelled) return;
+        setSteps((data.suggestions || []).map(suggestionToStep));
+        setSummary(data.summary || {});
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(err.message);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Regenerate the collector fragment (debounced) whenever the selected steps or
+  // a rename target change.
+  useEffect(() => {
+    clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(async () => {
+      try {
+        const r = await fetch("/api/v1/builder/pipeline", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(buildPipelineSpec(steps)),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          setGenError(data.error || r.status + " " + r.statusText);
+          setConfig("");
+        } else {
+          setGenError("");
+          setConfig(data.config || "");
+        }
+      } catch (err) {
+        setGenError(err.message);
+        setConfig("");
+      }
+    }, 300);
+    return () => clearTimeout(debounceRef.current);
+  }, [steps]);
+
+  const update = (i, s) => setSteps(steps.map((x, j) => (j === i ? s : x)));
+  const selectedCount = steps.filter((s) => s.selected && TRANSFORM_ACTIONS.has(s.action)).length;
+
+  if (loading) return html`<p class="bld-muted">Loading pipeline suggestions…</p>`;
+  if (loadError) return html`<p class="bld-error">Could not load suggestions: ${loadError}</p>`;
+
+  return html`
+    <div class="bld-checks">
+      <p class="bld-muted">
+        Configure a Collector pipeline over the conventions this proxy has observed. Steps are seeded from the
+        heuristic suggestion engine; toggle the ones to apply and the <code>transform/semconv</code> processor
+        config updates live. No hand-written YAML.
+      </p>
+      ${steps.length === 0
+        ? html`<p class="bld-muted">No suggestions yet. Send telemetry through the proxy, then reopen the Pipeline tab.</p>`
+        : html`
+            <div class="bld-pipe-summary bld-muted">
+              ${selectedCount} of ${steps.length} suggestion(s) selected
+              ${Object.keys(summary).length
+                ? html` · ${Object.entries(summary).map(([a, n]) => html`<span key=${a} class="bld-pipe-tally">${a}: ${n}</span>`)}`
+                : null}
+            </div>
+            <div class="bld-check-list">
+              ${steps.map((s, i) => html`<${PipelineStepCard} key=${s.key} step=${s} onUpdate=${(x) => update(i, x)} />`)}
+            </div>
+          `}
+      <div class="bld-preview">
+        <div class="bld-preview-head">
+          <h3>Collector pipeline config</h3>
+          <button
+            class="bld-btn bld-btn-sm"
+            disabled=${!config || selectedCount === 0}
+            onClick=${() => downloadText("semconv-pipeline.yaml", config)}
+            title="Download the collector config fragment"
+          >
+            Download .yaml
+          </button>
+        </div>
+        ${genError ? html`<p class="bld-error">${genError}</p>` : null}
+        ${config ? html`<pre>${config}</pre>` : html`<p class="bld-muted">Select a suggestion to generate the pipeline config.</p>`}
+      </div>
+    </div>
+  `;
+}
+
 function Builder() {
   const [loading, setLoading] = useState(true);
   const [seedError, setSeedError] = useState("");
@@ -635,6 +882,7 @@ function Builder() {
     diagnostics_format: "",
     filters: [],
   });
+  const [validation, setValidation] = useState({ loading: false, result: null, error: "", gated: false });
   const debounceRef = useRef(null);
 
   // Seed the definitions table and load the check catalog once on mount.
@@ -727,6 +975,33 @@ function Builder() {
     }
   }
 
+  // Run the in-proxy validation loop: post the current registry state to
+  // /builder/validate and surface weaver's diagnostics. A 503 means the loop is
+  // gated off (no weaver binary) — handled distinctly so the UI explains it
+  // rather than showing a generic error.
+  async function validate() {
+    setValidation({ loading: true, result: null, error: "", gated: false });
+    try {
+      const r = await fetch("/api/v1/builder/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildState(manifest, rows, checks, catalog, config)),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 503) {
+        setValidation({ loading: false, result: null, error: data.error || "validation unavailable", gated: true });
+        return;
+      }
+      if (!r.ok) {
+        setValidation({ loading: false, result: null, error: data.error || r.status + " " + r.statusText, gated: false });
+        return;
+      }
+      setValidation({ loading: false, result: data, error: "", gated: false });
+    } catch (err) {
+      setValidation({ loading: false, result: null, error: err.message, gated: false });
+    }
+  }
+
   if (loading) return html`<p class="bld-muted">Loading discovered attributes…</p>`;
   if (seedError) return html`<p class="bld-error">Could not seed the builder: ${seedError}</p>`;
 
@@ -743,17 +1018,29 @@ function Builder() {
         <button class=${"bld-subtab" + (tab === "definitions" ? " active" : "")} role="tab" aria-selected=${tab === "definitions"} onClick=${() => setTab("definitions")}>Definitions</button>
         <button class=${"bld-subtab" + (tab === "checks" ? " active" : "")} role="tab" aria-selected=${tab === "checks"} onClick=${() => setTab("checks")}>Checks</button>
         <button class=${"bld-subtab" + (tab === "config" ? " active" : "")} role="tab" aria-selected=${tab === "config"} onClick=${() => setTab("config")}>Config</button>
+        <button class=${"bld-subtab" + (tab === "pipeline" ? " active" : "")} role="tab" aria-selected=${tab === "pipeline"} onClick=${() => setTab("pipeline")}>Pipeline</button>
       </div>
-      <${ManifestForm} manifest=${manifest} setManifest=${setManifest} />
-      ${tab === "definitions"
-        ? html`
-            <${GroupTools} rows=${rows} setRows=${setRows} />
-            <${AttrTable} rows=${rows} setRows=${setRows} />
-          `
-        : tab === "checks"
-        ? html`<${ChecksPanel} catalog=${catalog} catalogError=${catalogError} checks=${checks} setChecks=${setChecks} />`
-        : html`<${ConfigPanel} config=${config} setConfig=${setConfig} signalTypes=${signalTypes} />`}
-      <${Preview} files=${files} error=${genError} loading=${generating} onDownloadZip=${downloadZip} />
+      ${tab === "pipeline"
+        ? html`<${PipelinePanel} />`
+        : html`
+            <${ManifestForm} manifest=${manifest} setManifest=${setManifest} />
+            ${tab === "definitions"
+              ? html`
+                  <${GroupTools} rows=${rows} setRows=${setRows} />
+                  <${AttrTable} rows=${rows} setRows=${setRows} />
+                `
+              : tab === "checks"
+              ? html`<${ChecksPanel} catalog=${catalog} catalogError=${catalogError} checks=${checks} setChecks=${setChecks} />`
+              : html`<${ConfigPanel} config=${config} setConfig=${setConfig} signalTypes=${signalTypes} />`}
+            <${Preview}
+              files=${files}
+              error=${genError}
+              loading=${generating}
+              onDownloadZip=${downloadZip}
+              onValidate=${validate}
+              validation=${validation}
+            />
+          `}
     </div>
   `;
 }

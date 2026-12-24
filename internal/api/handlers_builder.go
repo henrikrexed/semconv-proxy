@@ -1,15 +1,21 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
 	"github.com/henrikrexed/semconv-proxy/internal/export"
 	"github.com/henrikrexed/semconv-proxy/internal/semconv"
 )
+
+// validateTimeout bounds a single in-proxy `weaver registry check` run so a
+// pathological registry cannot wedge the request.
+const validateTimeout = 30 * time.Second
 
 // isVersionedSchemaURL enforces §10.1: schema_url MUST be a versioned OTel schema
 // URL (http[s]://server[:port]/path/<version>). The check is intentionally
@@ -31,36 +37,47 @@ func isVersionedSchemaURL(s string) bool {
 	return strings.ContainsAny(seg, "0123456789")
 }
 
-// decodeAndGenerate decodes an export.BuilderState from the request body, applies
-// the §10 validation shared by /generate and /export.zip, and returns the
-// generated file set. On any failure it writes the appropriate error response and
-// returns ok=false so the caller can stop.
-func (s *Server) decodeAndGenerate(w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+// decodeBuilderState decodes an export.BuilderState from the request body and
+// applies the §10 validation shared by /generate, /export.zip and /validate. On
+// any failure it writes the appropriate error response and returns ok=false so
+// the caller can stop.
+func (s *Server) decodeBuilderState(w http.ResponseWriter, r *http.Request) (export.BuilderState, bool) {
 	var state export.BuilderState
 	if err := json.NewDecoder(r.Body).Decode(&state); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body", "BAD_REQUEST")
-		return nil, false
+		return state, false
 	}
 
 	if state.Manifest.SchemaURL == "" {
 		writeError(w, http.StatusBadRequest, "manifest.schema_url is required", "BAD_REQUEST")
-		return nil, false
+		return state, false
 	}
 	if !isVersionedSchemaURL(state.Manifest.SchemaURL) {
 		writeError(w, http.StatusBadRequest, "manifest.schema_url must be a versioned OTel schema URL (e.g. https://host/path/1.2.3)", "BAD_REQUEST")
-		return nil, false
+		return state, false
 	}
 	if len(state.Manifest.Dependencies) > 1 {
 		writeError(w, http.StatusBadRequest, "manifest.dependencies allows at most one entry (weaver v0.23, weaver#604)", "BAD_REQUEST")
-		return nil, false
+		return state, false
 	}
 	if state.Config != nil {
 		for _, f := range state.Config.FindingFilters {
 			if f.MinLevel != "" && !export.ValidFindingLevel(f.MinLevel) {
 				writeError(w, http.StatusBadRequest, "config.finding_filters min_level must be one of information|improvement|violation", "BAD_REQUEST")
-				return nil, false
+				return state, false
 			}
 		}
+	}
+	return state, true
+}
+
+// decodeAndGenerate decodes and validates a BuilderState, then returns the
+// generated file set using the pinned OTel default dependency. On any failure it
+// writes the error response and returns ok=false.
+func (s *Server) decodeAndGenerate(w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+	state, ok := s.decodeBuilderState(w, r)
+	if !ok {
+		return nil, false
 	}
 
 	var defaultDep *export.DependencySpec
@@ -127,6 +144,84 @@ func (s *Server) handleBuilderExportZip(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(archive)
+}
+
+// handleBuilderPipeline turns a posted pipeline spec (a set of attribute
+// transforms derived from WS3 suggestions) into an OpenTelemetry Collector config
+// fragment — the semconv transform processor plus the pipelines that reference
+// it (ISI-8516 WS2). This is the "configure a pipeline over captured conventions"
+// surface: no hand-written YAML, scoped to drop/aggregate/redact/rename.
+//
+//	POST /api/v1/builder/pipeline
+//
+// Body is an export.PipelineSpec. The response carries the rendered YAML plus a
+// suggested filename for client-side download.
+func (s *Server) handleBuilderPipeline(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "METHOD_NOT_ALLOWED")
+		return
+	}
+	var spec export.PipelineSpec
+	if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body", "BAD_REQUEST")
+		return
+	}
+	config, err := export.EmitCollectorPipeline(spec)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "pipeline generation failed", "PIPELINE_ERROR")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"config":   config,
+		"filename": "semconv-pipeline.yaml",
+	})
+}
+
+// handleBuilderValidate runs the in-proxy validation loop: it generates the
+// registry from the posted builder state (hermetically — no remote dependency
+// clone) and runs `weaver registry check` against it, returning the diagnostics
+// so the UI can show whether the assets the user is about to commit pass.
+//
+//	POST /api/v1/builder/validate
+//
+// The loop is gated on the weaver binary being available (WEAVER_BIN / PATH /
+// bundled). When it is not, the endpoint returns 503 with WEAVER_UNAVAILABLE so
+// the GUI can degrade gracefully — the generate/download paths still work without
+// it (design §6).
+func (s *Server) handleBuilderValidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "METHOD_NOT_ALLOWED")
+		return
+	}
+	binary := s.weaverBinary()
+	if binary == "" {
+		writeError(w, http.StatusServiceUnavailable, "in-proxy validation is not enabled (weaver binary unavailable); set WEAVER_BIN or install weaver to use it", "WEAVER_UNAVAILABLE")
+		return
+	}
+
+	state, ok := s.decodeBuilderState(w, r)
+	if !ok {
+		return
+	}
+
+	// Generate with a nil default dependency so the check stays hermetic: weaver
+	// does not clone the pinned OTel registry into its cache for a validation run.
+	files, err := s.exporter.Generate(state, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "generation failed", "GENERATE_ERROR")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), validateTimeout)
+	defer cancel()
+
+	result, err := export.RunWeaverCheck(ctx, binary, files)
+	if err != nil {
+		s.logger.Error("weaver validation run failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "validation run failed", "VALIDATE_ERROR")
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // handleBuilderPolicyTemplates serves the static, proxy-versioned policy check
