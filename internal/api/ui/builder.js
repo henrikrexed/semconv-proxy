@@ -43,6 +43,55 @@ const ACTION_BADGE = {
 };
 // Actions that produce a collector transform (flag is review-only, so excluded).
 const TRANSFORM_ACTIONS = new Set(["drop", "aggregate", "redact", "rename"]);
+// Actions a user may pick in the per-card .action-select (flag excluded — it is
+// a human-review marker, never emitted).
+const SELECTABLE_ACTIONS = ["drop", "aggregate", "redact", "rename"];
+
+// SEV_TOKEN mirrors ACTION_BADGE: it maps a suggestion severity to its CSS
+// modifier so severity color is driven from one place and never hard-coded.
+// Unknown/absent severity falls back to medium (the step-card accent default).
+const SEV_TOKEN = { high: "high", medium: "medium", low: "low" };
+function sevClass(sev) {
+  return SEV_TOKEN[sev] || "medium";
+}
+
+// stepCategory derives the single-word category tag/filter bucket for a pipeline
+// step from its suggestion rule (preferred) then action (REDLINES §2.2). Named
+// distinctly from the validate-panel's categoryOf(message), which classifies a
+// finding string.
+function stepCategory(step) {
+  const rule = step.rule || "";
+  if (rule === "pii-shaped" || step.action === "redact") return "PII";
+  if (rule === "high-cardinality") return "Cardinality";
+  if (rule === "deprecated") return "Deprecated";
+  if (rule === "type-mismatch") return "Type";
+  return "Review"; // not-in-registry / flag / unknown
+}
+
+// cardMeter derives the cardinality-utilisation meter model from a step's
+// evidence: fill fraction vs the per-attribute cap (falls back to the absolute
+// threshold when no cap was configured), plus the low/mid/high threshold class.
+// Returns null when there is no cardinality signal to show.
+function cardMeter(step) {
+  const ev = step.evidence || {};
+  const distinct = step.cardinality || Number(ev.cardinality) || 0;
+  if (!distinct) return null;
+  const cap = Number(ev.cap) || 0;
+  const denom = cap || Number(ev.threshold) || 0;
+  if (!denom) return null;
+  const frac = distinct / denom;
+  const level = frac >= 0.8 ? "high" : frac >= 0.5 ? "mid" : "low";
+  const pct = Math.round(frac * 100);
+  const basis = cap ? "cap" : "threshold";
+  return { distinct, denom, frac: Math.min(1, frac), pct, level, basis };
+}
+
+// humanizeCount shortens large series counts for the impact ribbon (57000→"57k").
+function humanizeCount(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, "") + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, "") + "k";
+  return String(n);
+}
 
 // suggestionToStep shapes one /api/v1/suggestions card into the pipeline step
 // model. Transformable suggestions start selected; a rename pre-fills its target
@@ -59,8 +108,32 @@ function suggestionToStep(sug, i) {
     rationale: sug.rationale || "",
     severity: sug.severity || "",
     rule: sug.rule || "",
+    cardinality: sug.cardinality || 0,
+    evidence: sug.evidence || {},
     transform,
     selected: transform,
+  };
+}
+
+// manualStep builds a user-authored transform step for an attribute the engine
+// did not flag (toolbar "+ Add manual transform"). It starts selected so it
+// flows straight into buildPipelineSpec; no severity/rule → "Review" category.
+function manualStep(attribute, action, i) {
+  return {
+    key: "m" + i,
+    attribute,
+    action,
+    signalTypes: [],
+    renameTo: "",
+    title: "Manually added transform.",
+    rationale: "Added by hand — not surfaced by the suggestion engine.",
+    severity: "",
+    rule: "",
+    cardinality: 0,
+    evidence: {},
+    manual: true,
+    transform: TRANSFORM_ACTIONS.has(action),
+    selected: true,
   };
 }
 
@@ -902,45 +975,117 @@ function ConfigPanel({ config, setConfig, signalTypes }) {
   `;
 }
 
-// PipelineStepCard renders one suggestion as a toggleable collector-pipeline
-// step: include checkbox, action badge, attribute, rationale, and (for rename)
-// an editable target. flag steps are shown but cannot be selected — they are
-// human-review markers with no transform.
-function PipelineStepCard({ step, onUpdate }) {
-  const badge = ACTION_BADGE[step.action] || "";
-  const toggleable = TRANSFORM_ACTIONS.has(step.action);
+// ActionSelect is the editable per-card action: a native <select> styled as the
+// colored action pill (REDLINES §2.5), so the user can override the engine's
+// recommendation. flag is never an option (non-transform), so this only renders
+// for transformable steps. Emitted OTTL is unchanged — buildPipelineSpec reads
+// step.action regardless of how it was set.
+function ActionSelect({ step, onUpdate }) {
+  const cls = "badge " + (ACTION_BADGE[step.action] || "") + " action-select";
   return html`
-    <div class=${"bld-check-card bld-pipe-step" + (step.selected ? " selected" : "")}>
-      <div class="bld-check-head">
-        <label class="bld-check">
-          <input
-            type="checkbox"
-            checked=${step.selected}
-            disabled=${!toggleable}
-            onChange=${(e) => onUpdate({ ...step, selected: e.target.checked })}
-          />
+    <select
+      class=${cls}
+      title="pipeline action — override the engine here"
+      value=${step.action}
+      onChange=${(e) => onUpdate({ ...step, action: e.target.value })}
+    >
+      ${SELECTABLE_ACTIONS.map((a) => html`<option key=${a} value=${a}>${a}</option>`)}
+    </select>
+  `;
+}
+
+// StepDetail renders the action-specific third row of a step card (REDLINES
+// §3.4): a cardinality meter for drop/aggregate, before→after for rename, a
+// masked-value preview for redact, and a needs-review note for flag.
+function StepDetail({ step, onUpdate }) {
+  if (step.action === "rename") {
+    return html`
+      <div class="bld-pipe-detail">
+        <div class="bld-rename-row">
           <code>${step.attribute}</code>
-        </label>
-        <span class=${"badge " + badge} title="recommended pipeline action">${step.action}</span>
-        ${step.severity ? html`<span class="bld-muted">${step.severity}</span>` : null}
+          <span class="arrow">→</span>
+          <input
+            class="bld-rename-input"
+            placeholder="target.attribute.name"
+            value=${step.renameTo}
+            onInput=${(e) => onUpdate({ ...step, renameTo: e.target.value })}
+          />
+        </div>
+      </div>
+    `;
+  }
+  if (step.action === "redact") {
+    const sample = (step.evidence && step.evidence.top_values || "").split(",")[0].trim();
+    return html`
+      <div class="bld-pipe-detail bld-mask-row">
+        ${sample ? html`<code>${sample}</code>` : html`<code class="bld-muted">value</code>`}
+        <span class="arrow">→</span>
+        <code class="masked">•••••••</code>
+        <span class="bld-muted">(masked)</span>
+      </div>
+    `;
+  }
+  if (step.action === "flag") {
+    return html`
+      <div class="bld-pipe-detail bld-mask-row">
+        <span class="needs-review">Needs review</span>
+        <span class="bld-muted">emits no transform until a human decides.</span>
+      </div>
+    `;
+  }
+  // drop / aggregate → cardinality utilisation meter.
+  const m = cardMeter(step);
+  if (!m) return null;
+  const label = `${humanizeCount(m.distinct)} / ${humanizeCount(m.denom)} series · ${m.pct}% of ${m.basis}`;
+  return html`
+    <div class="bld-pipe-detail">
+      <div
+        class=${"meter " + m.level}
+        role="progressbar"
+        aria-valuenow=${m.pct}
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-label=${label}
+      >
+        <span style=${"width:" + m.frac * 100 + "%"}></span>
+      </div>
+      <div class="meter-label">${label}</div>
+    </div>
+  `;
+}
+
+// PipelineStepCard renders one suggestion as a toggleable collector-pipeline
+// step with a severity left-accent bar, editable action, category tag, impact
+// line, and an action-specific detail row. flag steps carry the dashed `review`
+// treatment, keep the static badge, and cannot be selected.
+function PipelineStepCard({ step, onUpdate }) {
+  const toggleable = TRANSFORM_ACTIONS.has(step.action);
+  const sev = sevClass(step.severity);
+  const cls =
+    "bld-check-card bld-pipe-step sev-" + sev +
+    (step.selected ? " selected" : "") +
+    (toggleable ? "" : " review");
+  const impact = step.title || step.rationale || "";
+  return html`
+    <div class=${cls}>
+      <div class="bld-check-head">
+        <input
+          type="checkbox"
+          class="bld-pipe-check"
+          checked=${step.selected}
+          disabled=${!toggleable}
+          onChange=${(e) => onUpdate({ ...step, selected: e.target.checked })}
+        />
+        <code class="bld-pipe-attr">${step.attribute}</code>
+        ${toggleable
+          ? html`<${ActionSelect} step=${step} onUpdate=${onUpdate} />`
+          : html`<span class=${"badge " + (ACTION_BADGE[step.action] || "")} title="recommended pipeline action">${step.action}</span>`}
+        <span class="tag-chip">${stepCategory(step)}</span>
+        ${step.severity ? html`<span class=${"sev-pill " + sev}>${step.severity}</span>` : null}
         ${step.signalTypes.map((s) => html`<span class="badge" key=${s}>${s}</span>`)}
       </div>
-      ${step.rationale ? html`<p class="bld-muted">${step.rationale}</p>` : null}
-      ${step.action === "rename"
-        ? html`
-            <label class="bld-field">
-              <span>Rename to</span>
-              <input
-                placeholder="target.attribute.name"
-                value=${step.renameTo}
-                onInput=${(e) => onUpdate({ ...step, renameTo: e.target.value })}
-              />
-            </label>
-          `
-        : null}
-      ${step.action === "flag"
-        ? html`<p class="bld-muted"><em>Review-only — flagged for a human decision, emits no transform.</em></p>`
-        : null}
+      ${impact ? html`<p class="bld-pipe-impact bld-muted" title=${step.rationale}>${impact}</p>` : null}
+      <${StepDetail} step=${step} onUpdate=${onUpdate} />
     </div>
   `;
 }
@@ -954,10 +1099,16 @@ function PipelinePanel() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [steps, setSteps] = useState([]);
-  const [summary, setSummary] = useState({});
   const [config, setConfig] = useState("");
   const [genError, setGenError] = useState("");
+  const [filter, setFilter] = useState("All");
+  const [seedNames, setSeedNames] = useState([]);
+  const [adding, setAdding] = useState(false);
+  const [draftAttr, setDraftAttr] = useState("");
+  const [draftAction, setDraftAction] = useState("drop");
+  const [copied, setCopied] = useState(false);
   const debounceRef = useRef(null);
+  const manualSeq = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -965,7 +1116,6 @@ function PipelinePanel() {
       .then((data) => {
         if (cancelled) return;
         setSteps((data.suggestions || []).map(suggestionToStep));
-        setSummary(data.summary || {});
         setLoading(false);
       })
       .catch((err) => {
@@ -973,6 +1123,13 @@ function PipelinePanel() {
         setLoadError(err.message);
         setLoading(false);
       });
+    // Seed attribute names power the manual-add autocomplete; a failure here is
+    // non-fatal — the user can still type a name free-hand.
+    getJSON("/api/v1/builder/seed")
+      .then((data) => {
+        if (!cancelled) setSeedNames((data.attributes || []).map((a) => a.id).filter(Boolean));
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -1006,10 +1163,54 @@ function PipelinePanel() {
   }, [steps]);
 
   const update = (i, s) => setSteps(steps.map((x, j) => (j === i ? s : x)));
-  const selectedCount = steps.filter((s) => s.selected && TRANSFORM_ACTIONS.has(s.action)).length;
+
+  // Ribbon stats — all derived from the current selection so the numbers update
+  // live as the user toggles, edits an action, or adds a manual transform.
+  const sel = steps.filter((s) => s.selected && TRANSFORM_ACTIONS.has(s.action));
+  const selectedCount = sel.length;
+  const seriesFolded = sel
+    .filter((s) => s.action === "drop" || s.action === "aggregate")
+    .reduce((n, s) => n + (s.cardinality || Number((s.evidence || {}).cardinality) || 0), 0);
+  const redactCount = sel.filter((s) => s.action === "redact").length;
+  const renameCount = sel.filter((s) => s.action === "rename").length;
+
+  // Filter chips: All + High (severity) + each category present. Each carries a
+  // live count of the steps it matches.
+  const matches = (s, f) =>
+    f === "All" ? true : f === "High" ? s.severity === "high" : stepCategory(s) === f;
+  const chips = ["All"];
+  if (steps.some((s) => s.severity === "high")) chips.push("High");
+  ["PII", "Cardinality", "Deprecated", "Type", "Review"].forEach((c) => {
+    if (steps.some((s) => stepCategory(s) === c)) chips.push(c);
+  });
+  const visibleSteps = steps
+    .map((s, i) => [s, i])
+    .filter(([s]) => matches(s, filter));
+
+  const selectAllHigh = () =>
+    setSteps(steps.map((s) =>
+      s.severity === "high" && TRANSFORM_ACTIONS.has(s.action) ? { ...s, selected: true } : s));
+
+  const addManualStep = () => {
+    const name = draftAttr.trim();
+    if (!name) return;
+    setSteps([...steps, manualStep(name, draftAction, manualSeq.current++)]);
+    setDraftAttr("");
+    setAdding(false);
+  };
+
+  const copyConfig = () => {
+    if (!config || !navigator.clipboard) return;
+    navigator.clipboard.writeText(config).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
 
   if (loading) return html`<p class="bld-muted">Loading pipeline suggestions…</p>`;
   if (loadError) return html`<p class="bld-error">Could not load suggestions: ${loadError}</p>`;
+
+  const empty = steps.length === 0;
 
   return html`
     <div class="bld-checks">
@@ -1018,34 +1219,117 @@ function PipelinePanel() {
         heuristic suggestion engine; toggle the ones to apply and the <code>transform/semconv</code> processor
         config updates live. No hand-written YAML.
       </p>
-      ${steps.length === 0
-        ? html`<p class="bld-muted">No suggestions yet. Send telemetry through the proxy, then reopen the Pipeline tab.</p>`
-        : html`
-            <div class="bld-pipe-summary bld-muted">
-              ${selectedCount} of ${steps.length} suggestion(s) selected
-              ${Object.keys(summary).length
-                ? html` · ${Object.entries(summary).map(([a, n]) => html`<span key=${a} class="bld-pipe-tally">${a}: ${n}</span>`)}`
-                : null}
+
+      ${empty
+        ? html`
+            <div class="bld-pipe-empty">
+              <div class="glyph">◎</div>
+              <h3>No suggestions yet</h3>
+              <p class="bld-muted">
+                Send telemetry through the proxy so it can observe your conventions, then reopen the Pipeline tab —
+                high-cardinality, PII-shaped, and deprecated attributes will surface here as tunable transforms.
+              </p>
+              <a class="bld-btn bld-btn-ghost bld-btn-sm" href="/docs/" target="_blank" rel="noopener">How to send telemetry →</a>
             </div>
-            <div class="bld-check-list">
-              ${steps.map((s, i) => html`<${PipelineStepCard} key=${s.key} step=${s} onUpdate=${(x) => update(i, x)} />`)}
+          `
+        : html`
+            <div class="stat-ribbon">
+              <div class="stat-tile"><div class="num" style="color:var(--accent)">${selectedCount}</div><div class="lbl">transforms active</div></div>
+              <div class="stat-tile"><div class="num" style="color:var(--stable)">~${humanizeCount(seriesFolded)}</div><div class="lbl">metric series folded</div></div>
+              <div class="stat-tile"><div class="num" style="color:var(--deprecated)">${redactCount}</div><div class="lbl">PII field(s) redacted</div></div>
+              <div class="stat-tile"><div class="num" style="color:var(--rc)">${renameCount}</div><div class="lbl">deprecated renamed</div></div>
+            </div>
+
+            <div class="bld-pipe-toolbar">
+              <div class="scope bld-pipe-filters">
+                ${chips.map((c) => {
+                  const n = c === "All" ? steps.length : steps.filter((s) => matches(s, c)).length;
+                  return html`
+                    <button
+                      key=${c}
+                      class=${"scope-btn" + (filter === c ? " active" : "")}
+                      onClick=${() => setFilter(c)}
+                    >${c} ${n}</button>
+                  `;
+                })}
+              </div>
+              <div class="bld-pipe-toolbar-actions">
+                <button class="bld-btn bld-btn-ghost bld-btn-sm" onClick=${selectAllHigh} disabled=${!steps.some((s) => s.severity === "high" && TRANSFORM_ACTIONS.has(s.action))}>
+                  Select all high
+                </button>
+                <button class="bld-btn bld-btn-sm" onClick=${() => setAdding(!adding)}>+ Add manual transform</button>
+              </div>
+            </div>
+
+            ${adding
+              ? html`
+                  <div class="bld-pipe-addrow">
+                    <input
+                      class="bld-pipe-addattr"
+                      list="bld-seed-names"
+                      placeholder="attribute.name"
+                      value=${draftAttr}
+                      onInput=${(e) => setDraftAttr(e.target.value)}
+                      onKeyDown=${(e) => e.key === "Enter" && addManualStep()}
+                    />
+                    <datalist id="bld-seed-names">
+                      ${seedNames.map((n) => html`<option key=${n} value=${n}></option>`)}
+                    </datalist>
+                    <select
+                      class=${"badge " + (ACTION_BADGE[draftAction] || "") + " action-select"}
+                      value=${draftAction}
+                      onChange=${(e) => setDraftAction(e.target.value)}
+                    >
+                      ${SELECTABLE_ACTIONS.map((a) => html`<option key=${a} value=${a}>${a}</option>`)}
+                    </select>
+                    <button class="bld-btn bld-btn-sm" onClick=${addManualStep} disabled=${!draftAttr.trim()}>Add</button>
+                    <button class="bld-btn bld-btn-ghost bld-btn-sm" onClick=${() => setAdding(false)}>Cancel</button>
+                  </div>
+                `
+              : null}
+          `}
+
+      ${empty
+        ? null
+        : html`
+            <div class="bld-pipe-layout">
+              <div class="bld-pipe-steps">
+                ${visibleSteps.length === 0
+                  ? html`<p class="bld-muted">No steps match the <strong>${filter}</strong> filter.</p>`
+                  : html`
+                      <div class="bld-check-list">
+                        ${visibleSteps.map(([s, i]) => html`<${PipelineStepCard} key=${s.key} step=${s} onUpdate=${(x) => update(i, x)} />`)}
+                      </div>
+                    `}
+              </div>
+              <div class="bld-pipe-pane">
+                <div class="bld-preview">
+                  <div class="bld-preview-head">
+                    <h3>Collector pipeline config</h3>
+                    <span class="badge stable" title="generated from your selections">auto-generated · no YAML by hand</span>
+                    <button class="bld-btn bld-btn-ghost bld-btn-sm" onClick=${copyConfig} disabled=${!config}>
+                      ${copied ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  ${genError ? html`<p class="bld-error">${genError}</p>` : null}
+                  ${config
+                    ? html`<pre>${config}</pre>`
+                    : html`<p class="bld-muted">Select a suggestion to generate the pipeline config.</p>`}
+                  <div class="bld-pipe-pane-foot">
+                    <span class="bld-muted">${selectedCount} transform(s) wired</span>
+                    <button
+                      class="bld-btn bld-btn-sm"
+                      disabled=${!config || selectedCount === 0}
+                      onClick=${() => downloadText("semconv-pipeline.yaml", config)}
+                      title="Download the collector config fragment"
+                    >
+                      Download .yaml
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
           `}
-      <div class="bld-preview">
-        <div class="bld-preview-head">
-          <h3>Collector pipeline config</h3>
-          <button
-            class="bld-btn bld-btn-sm"
-            disabled=${!config || selectedCount === 0}
-            onClick=${() => downloadText("semconv-pipeline.yaml", config)}
-            title="Download the collector config fragment"
-          >
-            Download .yaml
-          </button>
-        </div>
-        ${genError ? html`<p class="bld-error">${genError}</p>` : null}
-        ${config ? html`<pre>${config}</pre>` : html`<p class="bld-muted">Select a suggestion to generate the pipeline config.</p>`}
-      </div>
     </div>
   `;
 }
@@ -1278,3 +1562,4 @@ export function mount(container) {
 // Exported for the pure-logic self-check (_builder_selfcheck.mjs). Not used by the
 // browser island, which only calls mount().
 export { bucketOf, attrOf, categoryOf, quickFixOf };
+export { stepCategory, cardMeter, humanizeCount };
