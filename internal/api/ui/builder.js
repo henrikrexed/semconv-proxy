@@ -300,7 +300,7 @@ function AttrTable({ rows, setRows }) {
           ${rows.map((r, i) => {
             const chip = chipFor(r.crossRef);
             return html`
-              <tr key=${r.id}>
+              <tr key=${r.id} id=${"attr-" + r.id}>
                 <td class="bld-col-sel">
                   <input
                     type="checkbox"
@@ -406,40 +406,224 @@ function TreeNode({ node, files }) {
   `;
 }
 
-// ValidationResults renders the outcome of the in-proxy validate loop: the gated
-// notice when weaver is unavailable, an error, or weaver's pass/fail verdict plus
-// per-finding diagnostics.
-function ValidationResults({ validation }) {
-  if (!validation) return null;
-  if (validation.loading) return html`<p class="bld-muted">Running <code>weaver registry check</code>…</p>`;
-  if (validation.gated) {
-    return html`<p class="bld-muted bld-validate-gated">
-      In-proxy validation is not enabled on this deployment. The generated assets are still valid and downloadable;
-      run <code>weaver registry check</code> in your own pipeline, or set <code>WEAVER_BIN</code> to enable the live loop.
-    </p>`;
+// --- Validate-panel helpers (ISI-8554, ISI-8545 §4) --------------------------
+//
+// weaver only emits { severity, message } per finding (export.ValidationFinding) —
+// there is no stage/attr/file field on the API despite the ISI-8545 redline's
+// assumption. We bucket by severity for the accordion and derive the attribute
+// name from the policy message text, which embeds it as 'attr.name' (see the
+// sprintf templates in internal/export/policy.go).
+// ponytail: attribute/category are parsed from the message string, not first-class
+// API fields; if a message format changes the chip simply drops out — no hard
+// dependency, no API change (per the ticket's "no API change" scope).
+const SEV_GROUPS = [
+  { key: "error", label: "Errors", sev: "high", open: true },
+  { key: "warning", label: "Warnings", sev: "medium", open: true },
+  { key: "info", label: "Info", sev: "low", open: false },
+];
+
+// bucketOf maps a weaver severity onto one of the three accordion groups.
+function bucketOf(severity) {
+  const s = (severity || "").toLowerCase();
+  if (s === "error") return "error";
+  if (s === "warning" || s === "warn") return "warning";
+  return "info";
+}
+
+// attrOf extracts the attribute name a finding refers to from its message. Policy
+// messages quote it ('attr.name'); returns "" when no quoted token is present.
+function attrOf(message) {
+  const m = /'([^']+)'/.exec(message || "");
+  return m ? m[1] : "";
+}
+
+// categoryOf derives a human policy-category label from the message so each
+// finding carries context even though weaver doesn't tag a stage. "" = no match.
+function categoryOf(message) {
+  const m = (message || "").toLowerCase();
+  if (m.includes("stability")) return "stability";
+  if (m.includes("requirement_level")) return "requirement_level";
+  if (m.includes("prefix") || m.includes("namespace") || m.includes("allow-list")) return "namespace";
+  if (m.includes("renamed") || m.includes("deprecated")) return "deprecation";
+  if (m.includes("type")) return "type";
+  return "";
+}
+
+// quickFixOf detects the two auto-fixable policy findings and returns the row
+// field + value to set, or null. semconv's "experimental" is the local
+// "development" stability value.
+function quickFixOf(message) {
+  const m = (message || "").toLowerCase();
+  if (m.includes("stability")) return { field: "stability", value: "development", label: "Quick-fix: set stability development" };
+  if (m.includes("requirement_level")) return { field: "requirement_level", value: "recommended", label: "Quick-fix: set requirement_level recommended" };
+  return null;
+}
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).catch(() => {});
   }
-  if (validation.error) return html`<p class="bld-error">${validation.error}</p>`;
-  const res = validation.result;
-  if (!res) return null;
-  const findings = res.findings || [];
+}
+
+// Finding renders one diagnostic: the message, derived context chips (category +
+// attribute), a jump-to-source View link, and an optional client-side quick-fix.
+function Finding({ finding, onViewFinding, onQuickFix }) {
+  const attr = attrOf(finding.message);
+  const cat = categoryOf(finding.message);
+  const fix = attr ? quickFixOf(finding.message) : null;
   return html`
-    <div class="bld-validate-result">
-      <p class=${res.ok ? "bld-validate-ok" : "bld-validate-fail"}>
-        ${res.ok ? "✓ weaver registry check passed" : "✗ weaver registry check reported issues"}
-        <span class="bld-muted"> (exit ${res.exit_code}, ${findings.length} finding${findings.length === 1 ? "" : "s"})</span>
-      </p>
-      ${findings.length
-        ? html`<ul class="bld-validate-list">
-            ${findings.map(
-              (f, i) => html`<li key=${i}><span class=${"badge " + (f.severity === "error" ? "deprecated" : "development")}>${f.severity || "?"}</span> ${f.message}</li>`
-            )}
-          </ul>`
-        : null}
+    <div class="finding">
+      <div class="f-msg">${finding.message}</div>
+      <div class="f-ctx">
+        ${cat ? html`<span class="badge stable" title="Policy category">${cat}</span>` : null}
+        ${attr ? html`<span class="badge type" title="Attribute">attr</span><span class="f-attr">${attr}</span>` : null}
+        <div class="f-actions">
+          ${fix ? html`<button class="bld-btn bld-btn-sm bld-btn-ghost" onClick=${() => onQuickFix(attr, fix)} title=${fix.label}>${fix.label}</button>` : null}
+          ${attr ? html`<button class="f-view" onClick=${() => onViewFinding(attr)} title="Jump to this attribute in Definitions">View →</button>` : null}
+        </div>
+      </div>
     </div>
   `;
 }
 
-function Preview({ files, error, loading, onDownloadZip, onValidate, validation }) {
+// AccGroup is one collapsible severity section. Errors/Warnings default open, Info
+// collapsed; keyboard-toggleable (Enter/Space) with role=button + aria-expanded.
+function AccGroup({ group, findings, onViewFinding, onQuickFix }) {
+  const [open, setOpen] = useState(group.open);
+  if (!findings.length) return null;
+  const toggle = () => setOpen((o) => !o);
+  const onKey = (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggle();
+    }
+  };
+  return html`
+    <div class="acc-group" aria-expanded=${open}>
+      <div class="acc-head" role="button" tabindex="0" aria-expanded=${open}
+           aria-label=${group.label + ": " + findings.length + " finding" + (findings.length === 1 ? "" : "s")}
+           onClick=${toggle} onKeyDown=${onKey}>
+        <span class=${"dot " + group.sev}></span>
+        <span class="acc-label">${group.label}</span>
+        <span class="chevron">▾</span>
+        <span class=${"count-pill " + group.sev}>${findings.length}</span>
+      </div>
+      <div class="acc-body">
+        ${findings.map((f, i) => html`<${Finding} key=${i} finding=${f} onViewFinding=${onViewFinding} onQuickFix=${onQuickFix} />`)}
+      </div>
+    </div>
+  `;
+}
+
+// ValidationResults renders the outcome of the in-proxy validate loop across its
+// four states (running / passed / failed / gated-503), plus a generic run error.
+// Findings group into a severity accordion with per-finding context + quick-fix.
+function ValidationResults({ validation, onRerun, onViewFinding, onQuickFix, onDownloadZip, hasFiles }) {
+  if (!validation) return null;
+
+  // Running — skeleton ribbon + skeleton rows while the check is in flight.
+  if (validation.loading) {
+    return html`
+      <div class="bld-validate-result">
+        <div class="validate-ribbon run">
+          <span class="glyph">◐</span>
+          <div class="rib-main">
+            <span class="rib-title">Running weaver registry check…</span>
+            <span class="rib-sub">validating the generated registry</span>
+          </div>
+        </div>
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+      </div>
+    `;
+  }
+
+  // Gated (503) — actionable card with a copy-ready CLI command.
+  if (validation.gated) {
+    const cmd = "weaver registry check -r ./registry --policy ./registry/policies";
+    return html`
+      <div class="bld-validate-result">
+        <div class="validate-gated-card">
+          <div class="vg-head"><span class="glyph">⚙</span><strong>In-proxy validation isn't enabled here</strong></div>
+          <p class="bld-muted">The generated assets are still valid and downloadable. Run the check in your own pipeline, or set <code>WEAVER_BIN</code> to enable the live loop.</p>
+          <div class="validate-cmd">
+            <code>${cmd}</code>
+            <button class="bld-btn bld-btn-sm bld-btn-ghost" onClick=${() => copyText(cmd)} title="Copy command">Copy</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Infrastructure / network error — not a weaver verdict.
+  if (validation.error) {
+    return html`
+      <div class="bld-validate-result">
+        <div class="validate-ribbon fail">
+          <span class="glyph">✗</span>
+          <div class="rib-main">
+            <span class="rib-title">Validation could not run</span>
+            <span class="rib-sub">${validation.error}</span>
+          </div>
+          <div class="rib-right">
+            <button class="bld-btn bld-btn-sm bld-btn-ghost" onClick=${onRerun}>Re-run</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const res = validation.result;
+  if (!res) return null;
+  const findings = res.findings || [];
+  const byBucket = { error: [], warning: [], info: [] };
+  findings.forEach((f) => byBucket[bucketOf(f.severity)].push(f));
+  const counts = SEV_GROUPS.map((g) => ({ g, n: byBucket[g.key].length })).filter((x) => x.n);
+  const sub = `weaver registry check · exit ${res.exit_code} · ${findings.length} finding${findings.length === 1 ? "" : "s"}`;
+
+  // Passed — green ribbon, All-clear pill, download; no accordion.
+  if (res.ok) {
+    return html`
+      <div class="bld-validate-result">
+        <div class="validate-ribbon pass">
+          <span class="glyph">✓</span>
+          <div class="rib-main">
+            <span class="rib-title">Validation passed</span>
+            <span class="rib-sub">${sub}</span>
+          </div>
+          <div class="rib-right">
+            <span class="allclear-pill">All clear</span>
+            <button class="bld-btn bld-btn-sm" disabled=${!hasFiles} onClick=${onDownloadZip} title="Download the whole registry as a zip">Download all (.zip)</button>
+            <button class="bld-btn bld-btn-sm bld-btn-ghost" onClick=${onRerun}>Re-run</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Failed — red ribbon + per-severity count pills + accordion.
+  return html`
+    <div class="bld-validate-result">
+      <div class="validate-ribbon fail">
+        <span class="glyph">✗</span>
+        <div class="rib-main">
+          <span class="rib-title">Validation reported issues</span>
+          <span class="rib-sub">${sub}</span>
+        </div>
+        <div class="rib-right">
+          ${counts.map(({ g, n }) => html`<span class=${"count-pill " + g.sev} key=${g.key}>${n} ${g.label}</span>`)}
+          <button class="bld-btn bld-btn-sm bld-btn-ghost" onClick=${onRerun}>Re-run</button>
+        </div>
+      </div>
+      ${SEV_GROUPS.map(
+        (g) => html`<${AccGroup} key=${g.key} group=${g} findings=${byBucket[g.key]} onViewFinding=${onViewFinding} onQuickFix=${onQuickFix} />`
+      )}
+    </div>
+  `;
+}
+
+function Preview({ files, error, loading, onDownloadZip, onValidate, validation, onRerun, onViewFinding, onQuickFix }) {
   const paths = Object.keys(files);
   const tree = buildTree(files);
   const hasFiles = paths.length > 0;
@@ -457,7 +641,14 @@ function Preview({ files, error, loading, onDownloadZip, onValidate, validation 
         </button>
       </div>
       ${error ? html`<p class="bld-error">${error}</p>` : null}
-      <${ValidationResults} validation=${validation} />
+      <${ValidationResults}
+        validation=${validation}
+        onRerun=${onValidate}
+        onViewFinding=${onViewFinding}
+        onQuickFix=${onQuickFix}
+        onDownloadZip=${onDownloadZip}
+        hasFiles=${hasFiles}
+      />
       ${!hasFiles && !error
         ? html`<p class="bld-muted">Set a valid schema URL to preview the generated registry.</p>`
         : html`<${TreeNode} node=${tree} files=${files} />`}
@@ -979,13 +1170,16 @@ function Builder() {
   // /builder/validate and surface weaver's diagnostics. A 503 means the loop is
   // gated off (no weaver binary) — handled distinctly so the UI explains it
   // rather than showing a generic error.
-  async function validate() {
+  async function validate(rowsArg) {
+    // rowsArg lets quick-fix validate against freshly-patched rows without waiting
+    // for the setRows re-render; a click event (from onRerun) is ignored.
+    const useRows = Array.isArray(rowsArg) ? rowsArg : rows;
     setValidation({ loading: true, result: null, error: "", gated: false });
     try {
       const r = await fetch("/api/v1/builder/validate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildState(manifest, rows, checks, catalog, config)),
+        body: JSON.stringify(buildState(manifest, useRows, checks, catalog, config)),
       });
       const data = await r.json().catch(() => ({}));
       if (r.status === 503) {
@@ -1000,6 +1194,36 @@ function Builder() {
     } catch (err) {
       setValidation({ loading: false, result: null, error: err.message, gated: false });
     }
+  }
+
+  // viewFinding jumps to the Definitions tab and scrolls the referenced attribute
+  // row into view, flashing it briefly. Deferred one tick so the tab has rendered.
+  function viewFinding(attr) {
+    setTab("definitions");
+    setTimeout(() => {
+      const el = document.getElementById("attr-" + attr);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.add("bld-row-flash");
+        setTimeout(() => el.classList.remove("bld-row-flash"), 1600);
+      }
+    }, 60);
+  }
+
+  // quickFix patches the matching attribute row in place and re-validates against
+  // the patched rows (the generate preview re-runs on its own via the rows effect).
+  function quickFix(attr, fix) {
+    let changed = false;
+    const newRows = rows.map((r) => {
+      if (r.id === attr) {
+        changed = true;
+        return { ...r, [fix.field]: fix.value };
+      }
+      return r;
+    });
+    if (!changed) return;
+    setRows(newRows);
+    validate(newRows);
   }
 
   if (loading) return html`<p class="bld-muted">Loading discovered attributes…</p>`;
@@ -1039,6 +1263,8 @@ function Builder() {
               onDownloadZip=${downloadZip}
               onValidate=${validate}
               validation=${validation}
+              onViewFinding=${viewFinding}
+              onQuickFix=${quickFix}
             />
           `}
     </div>
@@ -1048,3 +1274,7 @@ function Builder() {
 export function mount(container) {
   render(html`<${Builder} />`, container);
 }
+
+// Exported for the pure-logic self-check (_builder_selfcheck.mjs). Not used by the
+// browser island, which only calls mount().
+export { bucketOf, attrOf, categoryOf, quickFixOf };
