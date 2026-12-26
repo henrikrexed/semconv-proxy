@@ -148,10 +148,17 @@ type pairState struct {
 func fnvHash(s string) uint64 {
 	h := uint64(2166136261)
 	for _, c := range s {
-		h ^= uint64(c)
+		h ^= uint64(c) // #nosec G115 -- rune is a Unicode code point, always non-negative
 		h *= 16777619
 	}
 	return h
+}
+
+// card64 converts an HLL cardinality estimate to int64. The estimate is bounded
+// by the number of observed values in a validation sample, far below MaxInt64,
+// so the conversion cannot overflow in practice.
+func card64(u uint64) int64 {
+	return int64(u) // #nosec G115 -- HLL count is bounded by the sample size
 }
 
 // Measure runs the FD validation measurement over a record sample. ws3Flagged
@@ -192,7 +199,7 @@ func Measure(records []Record, cfg Config, ws3Flagged map[string]bool) Report {
 		}
 		var acs []ac
 		for name, h := range byAttr {
-			if c := int64(h.Count()); c >= cfg.HighCardinalityThreshold {
+			if c := card64(h.Count()); c >= cfg.HighCardinalityThreshold {
 				acs = append(acs, ac{name, c})
 			}
 		}
@@ -275,9 +282,9 @@ func buildCandidates(pairs map[pairKey]*pairState, cfg Config, ws3Flagged map[st
 		if ps.samples < cfg.MinSamples {
 			continue
 		}
-		dx := int64(ps.hllA.Count())
-		dy := int64(ps.hllB.Count())
-		dj := int64(ps.hllJoint.Count())
+		dx := card64(ps.hllA.Count())
+		dy := card64(ps.hllB.Count())
+		dj := card64(ps.hllJoint.Count())
 		rel, redundant, conf := classify(key.a, key.b, dx, dy, dj, ps.samples, cfg.Tolerance)
 		if rel == RelationIndependent {
 			continue

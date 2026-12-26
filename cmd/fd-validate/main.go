@@ -250,11 +250,11 @@ func loadLogs(path string) ([]collapse.Record, error) {
 }
 
 func eachLine(path string, fn func([]byte) error) error {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path is an operator-supplied CLI argument for this validation tool
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1024*1024), 64*1024*1024) // allow large batches

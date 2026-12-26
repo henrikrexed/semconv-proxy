@@ -95,7 +95,6 @@ func Clusters(rep Report) []ClusterRecommendation {
 			members map[string]bool
 			conf    float64
 			samples int
-			init    bool
 		}
 		comps := map[string]*agg{}
 		for _, c := range bs.eq {

@@ -115,7 +115,7 @@ func main() {
 	outDir := flag.String("out", ".", "output directory for OTLP-JSON files")
 	flag.Parse()
 
-	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+	if err := os.MkdirAll(*outDir, 0o750); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -204,7 +204,7 @@ func genLogs() []byte {
 
 func writeFile(path string, b []byte, label string) {
 	// collector file exporter writes one batch per line; a single batch is fine.
-	if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
