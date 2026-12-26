@@ -506,3 +506,19 @@ html, body {
   .stat-ribbon { grid-template-columns: repeat(2, 1fr); }
   .bld-pipe-toolbar-actions { margin-left: 0; }
 }
+
+/* --- Assist panel (ISI-8517 WS2-ML LLM-assisted drafting) ------------------ */
+.bld-assist-input { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 14px; }
+.bld-assist-intent {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 64px;
+  background: var(--panel-2); color: inherit; border: 1px solid var(--border);
+  border-radius: 6px; padding: 10px 12px; font: inherit; line-height: 1.4;
+}
+.bld-assist-intent:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.bld-assist-actions { display: flex; justify-content: flex-end; }
+.bld-assist-h { margin: 16px 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.bld-assist-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.bld-assist-list li { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.bld-assist-rejected li { opacity: .85; }
+.bld-assist-reason { color: var(--deprecated); }
+.bld-assist-cfg-head { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; }

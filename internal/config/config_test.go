@@ -396,6 +396,54 @@ func TestDefaultEnforcementDisabled(t *testing.T) {
 	}
 }
 
+func TestDefaultAssistDisabled(t *testing.T) {
+	cfg := Default()
+	if cfg.Assist.Enabled {
+		t.Error("Default assist must be disabled (opt-in, bounded spend)")
+	}
+	if cfg.Assist.APIKeyEnv != "SEMCONV_PROXY_ASSIST_API_KEY" {
+		t.Errorf("Default assist api-key-env = %q", cfg.Assist.APIKeyEnv)
+	}
+	if cfg.Assist.MaxContextAttrs != 200 || cfg.Assist.MaxSteps != 50 {
+		t.Errorf("Default assist bounds = %d/%d", cfg.Assist.MaxContextAttrs, cfg.Assist.MaxSteps)
+	}
+}
+
+func TestValidateAssist(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{"disabled ignores empty endpoint", func(c *Config) {
+			c.Assist = AssistConfig{Enabled: false}
+		}, false},
+		{"enabled requires endpoint", func(c *Config) {
+			c.Assist = AssistConfig{Enabled: true, Model: "m"}
+		}, true},
+		{"enabled requires model", func(c *Config) {
+			c.Assist = AssistConfig{Enabled: true, Endpoint: "http://x/v1/chat/completions"}
+		}, true},
+		{"enabled valid", func(c *Config) {
+			c.Assist = AssistConfig{Enabled: true, Endpoint: "http://x/v1/chat/completions", Model: "m"}
+		}, false},
+		{"negative timeout", func(c *Config) {
+			c.Assist = AssistConfig{Enabled: true, Endpoint: "http://x", Model: "m", Timeout: -1}
+		}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.BackendEndpoint = "localhost:4317"
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("Validate() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateEnforcement(t *testing.T) {
 	tests := []struct {
 		name    string

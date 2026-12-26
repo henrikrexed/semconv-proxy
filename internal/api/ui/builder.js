@@ -1698,11 +1698,14 @@ function Builder() {
         <button class=${"bld-subtab" + (tab === "config" ? " active" : "")} role="tab" aria-selected=${tab === "config"} onClick=${() => setTab("config")}>Config</button>
         <button class=${"bld-subtab" + (tab === "pipeline" ? " active" : "")} role="tab" aria-selected=${tab === "pipeline"} onClick=${() => setTab("pipeline")}>Pipeline</button>
         <button class=${"bld-subtab" + (tab === "collapse" ? " active" : "")} role="tab" aria-selected=${tab === "collapse"} onClick=${() => setTab("collapse")}>Collapse</button>
+        <button class=${"bld-subtab" + (tab === "assist" ? " active" : "")} role="tab" aria-selected=${tab === "assist"} onClick=${() => setTab("assist")}>Assist ✦</button>
       </div>
       ${tab === "pipeline"
         ? html`<${PipelinePanel} />`
         : tab === "collapse"
         ? html`<${CollapsePanel} />`
+        : tab === "assist"
+        ? html`<${AssistPanel} />`
         : html`
             <${ManifestForm} manifest=${manifest} setManifest=${setManifest} />
             ${tab === "definitions"
@@ -1724,6 +1727,155 @@ function Builder() {
               onQuickFix=${quickFix}
             />
           `}
+    </div>
+  `;
+}
+
+// AssistPanel is the WS2-ML surface (ISI-8517): describe an intent in plain
+// language, a bring-your-own LLM proposes a draft pipeline, and the deterministic
+// validate loop disposes — every proposed step is checked against the observed
+// conventions server-side before any config is emitted. The feature is off by
+// default; a 503 renders a "not enabled" explainer rather than an error.
+function AssistPanel() {
+  const [intent, setIntent] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [disabled, setDisabled] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const submit = async () => {
+    if (!intent.trim()) return;
+    setLoading(true);
+    setError("");
+    setResult(null);
+    setDisabled(false);
+    try {
+      const r = await fetch("/api/v1/builder/assist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ intent }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 503) {
+        setDisabled(true);
+      } else if (!r.ok) {
+        setError(data.error || r.status + " " + r.statusText);
+      } else {
+        setResult(data);
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const copyConfig = () => {
+    if (!result || !result.config || !navigator.clipboard) return;
+    navigator.clipboard.writeText(result.config).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+
+  return html`
+    <div class="bld-checks">
+      <p class="bld-muted">
+        Describe what you want the pipeline to do — the assistant drafts collector transforms over the conventions
+        this proxy has observed. <strong>The model proposes; the proxy disposes:</strong> every step is validated
+        against your observed attributes before any config is emitted, so a hallucinated attribute is rejected, not
+        applied. Your intent is <strong>PII-redacted</strong> and only attribute <em>metadata</em> (names, types,
+        cardinality — never values) is sent to the endpoint.
+      </p>
+
+      <div class="bld-assist-input">
+        <textarea
+          class="bld-assist-intent"
+          rows="3"
+          placeholder="e.g. Reduce cost by folding high-cardinality user and session identifiers out of metrics, and redact anything that looks like PII in logs."
+          value=${intent}
+          onInput=${(e) => setIntent(e.target.value)}
+        ></textarea>
+        <div class="bld-assist-actions">
+          <button class="bld-btn" disabled=${loading || !intent.trim()} onClick=${submit}>
+            ${loading ? "Drafting…" : "Draft pipeline ✦"}
+          </button>
+        </div>
+      </div>
+
+      ${disabled
+        ? html`
+            <div class="bld-pipe-empty">
+              <div class="glyph">✦</div>
+              <h3>Assist is not enabled</h3>
+              <p class="bld-muted">
+                LLM-assisted drafting is opt-in and off by default. An operator enables it with
+                <code>--assist-enabled</code> and a bring-your-own endpoint (<code>--assist-endpoint</code>,
+                <code>--assist-model</code>, and an API key in the configured env var). The generate / validate
+                paths work without it.
+              </p>
+            </div>
+          `
+        : ""}
+
+      ${error ? html`<p class="bld-error">Assist failed: ${error}</p>` : ""}
+
+      ${result
+        ? html`
+            <div class="stat-ribbon">
+              <div class="stat-tile"><div class="num" style="color:var(--accent)">${(result.accepted || []).length}</div><div class="lbl">steps accepted</div></div>
+              <div class="stat-tile"><div class="num" style="color:var(--rc)">${(result.rejected || []).length}</div><div class="lbl">rejected (unvalidated)</div></div>
+              <div class="stat-tile"><div class="num" style="color:var(--deprecated)">${result.redacted_spans || 0}</div><div class="lbl">PII span(s) redacted</div></div>
+              <div class="stat-tile"><div class="num" style="color:var(--stable)">${result.context_attrs || 0}</div><div class="lbl">attrs in context</div></div>
+            </div>
+
+            ${result.redacted_spans
+              ? html`<p class="bld-muted">Redacted intent sent to <code>${result.model || "model"}</code>: <em>${result.safe_intent}</em></p>`
+              : ""}
+
+            ${(result.accepted || []).length
+              ? html`
+                  <h4 class="bld-assist-h">Accepted transforms</h4>
+                  <ul class="bld-assist-list">
+                    ${result.accepted.map((s, i) => html`
+                      <li key=${i}>
+                        <span class=${"badge " + (ACTION_BADGE[s.action] || "stable")}>${s.action}</span>
+                        <code>${s.attribute}</code>
+                        ${s.rename_to ? html` → <code>${s.rename_to}</code>` : ""}
+                        ${(s.signal_types && s.signal_types.length) ? html`<span class="bld-muted"> (${s.signal_types.join(", ")})</span>` : ""}
+                      </li>
+                    `)}
+                  </ul>
+                `
+              : html`<p class="bld-muted">No steps survived validation — refine the intent and try again.</p>`}
+
+            ${(result.rejected || []).length
+              ? html`
+                  <h4 class="bld-assist-h">Rejected by validation</h4>
+                  <ul class="bld-assist-list bld-assist-rejected">
+                    ${result.rejected.map((rj, i) => html`
+                      <li key=${i}>
+                        <code>${(rj.step || {}).attribute || "—"}</code>
+                        <span class="bld-muted"> ${(rj.step || {}).action || ""}</span>
+                        — <span class="bld-assist-reason">${rj.reason}</span>
+                      </li>
+                    `)}
+                  </ul>
+                `
+              : ""}
+
+            ${result.config
+              ? html`
+                  <div class="bld-assist-cfg-head">
+                    <h4 class="bld-assist-h">Draft collector config</h4>
+                    <button class="bld-btn bld-btn-ghost bld-btn-sm" onClick=${copyConfig}>${copied ? "Copied ✓" : "Copy"}</button>
+                  </div>
+                  <pre class="bld-code"><code>${result.config}</code></pre>
+                `
+              : ""}
+          `
+        : ""}
     </div>
   `;
 }

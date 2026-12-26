@@ -50,6 +50,26 @@ type Config struct {
 	BackendInsecure bool `mapstructure:"backend-insecure"`
 
 	Enforcement EnforcementConfig `mapstructure:"enforcement"`
+
+	Assist AssistConfig `mapstructure:"assist"`
+}
+
+// AssistConfig is the opt-in WS2-ML LLM-assisted pipeline-draft feature
+// (ISI-8517). Enabled defaults to false — the endpoint returns 503 until an
+// operator turns it on and points it at a bring-your-own LLM. The API key is
+// never stored in config (it would leak into logs/ConfigMaps); APIKeyEnv names
+// the environment variable the key is read from at startup. The feature is
+// control-plane only (POST /api/v1/builder/assist), so spend is bounded and
+// user-triggered.
+type AssistConfig struct {
+	Enabled         bool          `mapstructure:"enabled"`
+	Endpoint        string        `mapstructure:"endpoint"`          // BYO OpenAI-compatible chat/completions URL
+	Model           string        `mapstructure:"model"`             // model name sent to the endpoint
+	APIKeyEnv       string        `mapstructure:"api-key-env"`       // env var holding the endpoint API key (never the key itself)
+	Timeout         time.Duration `mapstructure:"timeout"`           // per-request LLM-call deadline
+	MaxContextAttrs int           `mapstructure:"max-context-attrs"` // cap on observed attributes (metadata only) in a prompt
+	MaxSteps        int           `mapstructure:"max-steps"`         // cap on transforms a single draft may contribute
+	MaxTokens       int           `mapstructure:"max-tokens"`        // cap on model completion tokens (0 = server default)
 }
 
 // EnforcementConfig is the opt-in active-enforcement stage (WS0 design,
@@ -123,6 +143,15 @@ func Default() *Config {
 				Action: "drop",
 			},
 		},
+		// #nosec G101 -- APIKeyEnv is the NAME of the env var the key is read from, not a credential. Storing a key here is exactly what this field exists to avoid.
+		Assist: AssistConfig{
+			Enabled:         false,
+			APIKeyEnv:       "SEMCONV_PROXY_ASSIST_API_KEY",
+			Timeout:         30 * time.Second,
+			MaxContextAttrs: 200,
+			MaxSteps:        50,
+			MaxTokens:       1024,
+		},
 	}
 }
 
@@ -153,6 +182,34 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Enforcement.validate(); err != nil {
 		return err
+	}
+	if err := c.Assist.validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validate checks the assist block only when it is enabled, so the disabled
+// default never blocks startup. When enabled, an endpoint and model are required
+// (there is nowhere to send the prompt otherwise) and the bounds must be sane.
+func (a *AssistConfig) validate() error {
+	if !a.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(a.Endpoint) == "" {
+		return fmt.Errorf("config: assist.endpoint is required when assist.enabled is true")
+	}
+	if strings.TrimSpace(a.Model) == "" {
+		return fmt.Errorf("config: assist.model is required when assist.enabled is true")
+	}
+	if a.Timeout < 0 {
+		return fmt.Errorf("config: assist.timeout must not be negative, got %s", a.Timeout)
+	}
+	if a.MaxContextAttrs < 0 {
+		return fmt.Errorf("config: assist.max-context-attrs must not be negative, got %d", a.MaxContextAttrs)
+	}
+	if a.MaxSteps < 0 {
+		return fmt.Errorf("config: assist.max-steps must not be negative, got %d", a.MaxSteps)
 	}
 	return nil
 }
@@ -254,6 +311,11 @@ var envKeys = map[string]string{
 	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_ACTION":         "enforcement.cardinality.action",
 	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_DEFAULT_BUDGET": "enforcement.cardinality.default-budget",
 	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_SAMPLE_RATE":    "enforcement.cardinality.sample-rate",
+
+	"SEMCONV_PROXY_ASSIST_ENABLED":     "assist.enabled",
+	"SEMCONV_PROXY_ASSIST_ENDPOINT":    "assist.endpoint",
+	"SEMCONV_PROXY_ASSIST_MODEL":       "assist.model",
+	"SEMCONV_PROXY_ASSIST_API_KEY_ENV": "assist.api-key-env",
 }
 
 // ApplyEnv overlays any set SEMCONV_PROXY_* environment variables onto cfg.
