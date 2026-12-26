@@ -183,6 +183,12 @@ func printReport(rep collapse.Report, ws3Count int) {
 			c.Relation, c.Confidence, c.A, c.CardA, c.B, c.CardB, c.CardJoint,
 			c.Redundant, c.Scope.Signal, c.Scope.Scope, c.Samples, novel)
 	}
+	cls := collapse.Clusters(rep)
+	fmt.Printf("\ngrouped recommendations (%d cards from %d pairwise candidates):\n", len(cls), rep.Collapsible)
+	for _, c := range cls {
+		fmt.Printf("  [%s %.2f] keep %s, drop %v  (%s/%s, n=%d)\n",
+			c.Kind, c.Confidence, c.Keep, c.Drop, c.Scope.Signal, c.Scope.Scope, c.Samples)
+	}
 	fmt.Printf("\nverdict: ")
 	switch {
 	case rep.NovelVsWS3Count == 0:
