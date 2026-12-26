@@ -35,6 +35,8 @@ type Metrics struct {
 	EnforcementActions      *prometheus.CounterVec
 	EnforcementEvalDuration *prometheus.HistogramVec
 	EnforcementHealthy      prometheus.Gauge
+
+	SensitiveDetections *prometheus.CounterVec
 }
 
 // RecordDriftEvent increments the per-type drift event counter. Safe on a nil
@@ -65,6 +67,16 @@ func (m *Metrics) RecordEnforcementAction(signalType, action, policy, mode strin
 		policy = "none"
 	}
 	m.EnforcementActions.WithLabelValues(signalType, action, policy, mode).Inc()
+}
+
+// RecordSensitiveDetection increments the sensitive-data detection counter for
+// one match, labeled by sensitivity class (pii/secret/token) and the rule-level
+// action taken. Safe on a nil receiver so the hot-path policy need not guard.
+func (m *Metrics) RecordSensitiveDetection(sensitivity, action string) {
+	if m == nil || m.SensitiveDetections == nil {
+		return
+	}
+	m.SensitiveDetections.WithLabelValues(sensitivity, action).Inc()
 }
 
 // ObserveEnforcementEval records the per-signal enforcement evaluation latency,
@@ -213,5 +225,11 @@ func New(registry *prometheus.Registry) *Metrics {
 			Name:      "enforcement_healthy",
 			Help:      "1 when the enforcement policy set is loaded and evaluable, 0 when degraded (governance blind; delivery unaffected)",
 		}),
+
+		SensitiveDetections: factory.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns,
+			Name:      "sensitive_detections_total",
+			Help:      "Sensitive-data (PII/secret/token) detections by the WS4b policy, by sensitivity class and the rule-level action taken (report/redact/block)",
+		}, []string{"sensitivity", "action"}),
 	}
 }
