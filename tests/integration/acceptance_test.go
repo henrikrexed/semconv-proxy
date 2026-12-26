@@ -415,7 +415,12 @@ func TestAcceptance_AC2_PipelineConfigureAndValidate(t *testing.T) {
 		t.Errorf("native pipeline render missing processor")
 	}
 
-	vcode, vbody := postJSON(t, env.apiBase+"/api/v1/builder/validate", `{"attributes":[]}`)
+	// A valid builder state: manifest.schema_url is required (and must be a
+	// versioned OTel schema URL) before the handler reaches the weaver run, so
+	// the weaver-present branch exercises real in-proxy validation rather than
+	// tripping a 400 on a malformed body (ISI-8576).
+	validateBody := `{"manifest":{"schema_url":"https://acme.com/schemas/0.1.0"},"groups":[]}`
+	vcode, vbody := postJSON(t, env.apiBase+"/api/v1/builder/validate", validateBody)
 	if export.LocateWeaver() == "" {
 		if vcode != http.StatusServiceUnavailable || !strings.Contains(vbody, "WEAVER_UNAVAILABLE") {
 			t.Errorf("validate without weaver: want 503 WEAVER_UNAVAILABLE, got %d %s", vcode, vbody)
