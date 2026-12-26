@@ -355,6 +355,15 @@ html, body {
   .bld-pipe-pane { position: sticky; top: 16px; }
 }
 
+/* ---- Collapse recommendations (ISI-8572): advisory cluster-grouped FD cards ---- */
+.bld-collapse-card { opacity: 0.8; transition: opacity .15s, border-color .15s; }
+.bld-collapse-card.selected { opacity: 1; border-color: var(--accent); }
+.bld-collapse-card .bld-check-head { flex-wrap: wrap; }
+.bld-collapse-meta { margin-left: auto; white-space: nowrap; }
+.bld-collapse-keep, .bld-collapse-drop { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.bld-collapse-keep select { max-width: 320px; }
+.bld-drop-chip { text-decoration: line-through; opacity: 0.8; }
+
 /* ---- Validation loop (ISI-8554 redesign, ISI-8545 §4) ---- */
 .bld-validate-result { margin: 8px 0; }
 

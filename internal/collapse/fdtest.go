@@ -30,8 +30,8 @@ import (
 // Candidate pairs are only formed within the same Scope — cross-scope
 // correlation is semantically noisy and rarely actionable (per the spike).
 type Scope struct {
-	Signal string
-	Scope  string
+	Signal string `json:"signal"`
+	Scope  string `json:"scope"`
 }
 
 // Record is one observed telemetry record (a span, a metric datapoint, or a
@@ -255,6 +255,22 @@ func Measure(records []Record, cfg Config, ws3Flagged map[string]bool) Report {
 		HighCardAttrs:  totalHigh,
 		CandidatePairs: len(pairs),
 	}
+	rep.Candidates = buildCandidates(pairs, cfg, ws3Flagged)
+	rep.Collapsible = len(rep.Candidates)
+	for _, c := range rep.Candidates {
+		if c.NovelVsWS3 {
+			rep.NovelVsWS3Count++
+		}
+	}
+	return rep
+}
+
+// buildCandidates turns accumulated pair sketches into sorted, scored collapse
+// candidates. It is shared by the batch Measure and the streaming Tracker so the
+// two paths classify identically. ws3Flagged nil ⇒ every candidate counts as
+// novel.
+func buildCandidates(pairs map[pairKey]*pairState, cfg Config, ws3Flagged map[string]bool) []Candidate {
+	var cands []Candidate
 	for key, ps := range pairs {
 		if ps.samples < cfg.MinSamples {
 			continue
@@ -267,7 +283,7 @@ func Measure(records []Record, cfg Config, ws3Flagged map[string]bool) Report {
 			continue
 		}
 		novel := ws3Flagged == nil || !ws3Flagged[redundant]
-		rep.Candidates = append(rep.Candidates, Candidate{
+		cands = append(cands, Candidate{
 			Scope:      key.scope,
 			A:          key.a,
 			B:          key.b,
@@ -282,22 +298,16 @@ func Measure(records []Record, cfg Config, ws3Flagged map[string]bool) Report {
 		})
 	}
 	// Deterministic, useful ordering: highest confidence first.
-	sort.Slice(rep.Candidates, func(i, j int) bool {
-		if rep.Candidates[i].Confidence != rep.Candidates[j].Confidence {
-			return rep.Candidates[i].Confidence > rep.Candidates[j].Confidence
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].Confidence != cands[j].Confidence {
+			return cands[i].Confidence > cands[j].Confidence
 		}
-		if rep.Candidates[i].A != rep.Candidates[j].A {
-			return rep.Candidates[i].A < rep.Candidates[j].A
+		if cands[i].A != cands[j].A {
+			return cands[i].A < cands[j].A
 		}
-		return rep.Candidates[i].B < rep.Candidates[j].B
+		return cands[i].B < cands[j].B
 	})
-	rep.Collapsible = len(rep.Candidates)
-	for _, c := range rep.Candidates {
-		if c.NovelVsWS3 {
-			rep.NovelVsWS3Count++
-		}
-	}
-	return rep
+	return cands
 }
 
 // classify applies the cardinality-ratio FD test. Returns the relation, the
