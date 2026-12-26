@@ -143,6 +143,7 @@ func Default() *Config {
 				Action: "drop",
 			},
 		},
+		// #nosec G101 -- APIKeyEnv is the NAME of the env var the key is read from, not a credential. Storing a key here is exactly what this field exists to avoid.
 		Assist: AssistConfig{
 			Enabled:         false,
 			APIKeyEnv:       "SEMCONV_PROXY_ASSIST_API_KEY",
