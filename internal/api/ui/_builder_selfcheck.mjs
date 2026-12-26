@@ -4,7 +4,7 @@
 // These helpers derive finding context (severity bucket, attribute, category,
 // quick-fix) from weaver's { severity, message } — the only fields the API carries.
 import assert from "node:assert/strict";
-import { bucketOf, attrOf, categoryOf, quickFixOf, stepCategory, cardMeter, humanizeCount } from "./builder.js";
+import { bucketOf, attrOf, categoryOf, quickFixOf, stepCategory, cardMeter, humanizeCount, collapseToCard, canRepick, dropFor, collapsePlan } from "./builder.js";
 
 // bucketOf: weaver severities collapse into the three accordion groups.
 assert.equal(bucketOf("error"), "error");
@@ -70,5 +70,46 @@ const mFallback = cardMeter({ cardinality: 5000, evidence: { threshold: "1000" }
 assert.equal(mFallback.basis, "threshold");
 assert.equal(mFallback.frac, 1);
 assert.equal(mFallback.level, "high");
+
+// --- ISI-8572 collapse-recommendation card helpers ---
+
+// collapseToCard: advisory cards start opted-OUT — a collapse is never auto-enforced.
+const eqRec = {
+  kind: "equivalent-cluster",
+  scope: { signal: "trace", scope: "k8s" },
+  keep: "k8s.pod.uid",
+  drop: ["k8s.pod.ip", "k8s.pod.name"],
+  members: ["k8s.pod.ip", "k8s.pod.name", "k8s.pod.uid"],
+  confidence: 0.99,
+  samples: 4200,
+};
+const detRec = {
+  kind: "determined",
+  scope: { signal: "metric", scope: "host" },
+  keep: "host.id",
+  drop: ["host.name"],
+  members: ["host.id", "host.name"],
+  confidence: 0.9,
+  samples: 900,
+};
+const eqCard = collapseToCard(eqRec, 0);
+const detCard = collapseToCard(detRec, 1);
+assert.equal(eqCard.selected, false, "collapse cards must start opted-out (advisory, never auto-enforced)");
+assert.equal(eqCard.keep, "k8s.pod.uid");
+assert.deepEqual(eqCard.members, eqRec.members);
+
+// canRepick: equivalence clusters let the operator re-pick the kept member; a
+// determined card's keep is the key and is fixed.
+assert.equal(canRepick(eqCard), true);
+assert.equal(canRepick(detCard), false);
+
+// dropFor: everything except the kept member; follows a re-pick.
+assert.deepEqual(dropFor(eqCard), ["k8s.pod.ip", "k8s.pod.name"]);
+const repicked = { ...eqCard, keep: "k8s.pod.name" };
+assert.deepEqual(dropFor(repicked), ["k8s.pod.ip", "k8s.pod.uid"]);
+
+// collapsePlan: only opted-in cards count toward the drop tally.
+assert.deepEqual(collapsePlan([eqCard, detCard]), { clusters: 0, dropAttrs: 0 });
+assert.deepEqual(collapsePlan([{ ...eqCard, selected: true }, { ...detCard, selected: true }]), { clusters: 2, dropAttrs: 3 });
 
 console.log("builder.selfcheck: all assertions passed");

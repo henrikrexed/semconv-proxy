@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
+	"github.com/henrikrexed/semconv-proxy/internal/collapse"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
 	"github.com/henrikrexed/semconv-proxy/internal/drift"
 	"github.com/henrikrexed/semconv-proxy/internal/export"
@@ -32,6 +33,7 @@ type Server struct {
 	semconv    *semconv.Registry
 	drift      *drift.Engine
 	suggest    *suggest.Engine
+	collapse   CollapseProvider
 	ready      bool
 
 	// weaverBin is the resolved weaver binary for the in-proxy validation loop,
@@ -80,6 +82,7 @@ func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Track
 	mux.HandleFunc("/api/v1/semconv/compare", s.handleCompare)
 	mux.HandleFunc("/api/v1/drift/events", s.handleDriftEvents)
 	mux.HandleFunc("/api/v1/suggestions", s.handleSuggestions)
+	mux.HandleFunc("/api/v1/collapse-candidates", s.handleCollapseCandidates)
 	mux.HandleFunc("/api/v1/builder/seed", s.handleBuilderSeed)
 	mux.HandleFunc("/api/v1/builder/generate", s.handleBuilderGenerate)
 	mux.HandleFunc("/api/v1/builder/policy-templates", s.handleBuilderPolicyTemplates)
@@ -123,6 +126,27 @@ func (s *Server) SetDrift(engine *drift.Engine) {
 // evaluates on demand.
 func (s *Server) SetSuggest(engine *suggest.Engine) {
 	s.suggest = engine
+}
+
+// CollapseProvider supplies the current advisory cluster-grouped collapse
+// recommendations observed over live traffic. The live FD candidate tracker
+// (ISI-8570, collapse.Tracker) implements this; the collapse-candidates handler
+// stays source-agnostic so the API + GUI can ship and be tested against any
+// provider.
+// Implementations must be safe for concurrent use — the handler reads from
+// request goroutines.
+type CollapseProvider interface {
+	// CollapseRecommendations returns the grouped advisory recommendations
+	// (one card per scope-cluster), already ordered most-confident first.
+	CollapseRecommendations() []collapse.ClusterRecommendation
+}
+
+// SetCollapse wires the live FD collapse-candidate tracker whose grouped
+// recommendations the collapse-candidates endpoint serves. Leaving it unset
+// makes the endpoint return 503 (the detector isn't running) — the same posture
+// as the suggestions endpoint before the suggest engine is wired.
+func (s *Server) SetCollapse(p CollapseProvider) {
+	s.collapse = p
 }
 
 func (s *Server) Start(ctx context.Context) error {

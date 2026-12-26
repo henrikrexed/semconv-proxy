@@ -152,6 +152,56 @@ function buildPipelineSpec(steps) {
   };
 }
 
+// Collapse-recommendation card kind → badge class (shared palette). An
+// equivalent-cluster is a mutual 1:1 set (keep any one); a determined card is
+// directional (keep the key, the determined attr is redundant).
+const COLLAPSE_KIND_BADGE = {
+  "equivalent-cluster": "release_candidate",
+  determined: "development",
+};
+
+// collapseToCard shapes one /api/v1/collapse-candidates recommendation into the
+// editable card model. Advisory: it starts opted-OUT (selected:false) — a
+// collapse is NEVER auto-enforced; the operator opts in explicitly.
+function collapseToCard(rec, i) {
+  return {
+    key: "c" + i,
+    kind: rec.kind,
+    signal: (rec.scope && rec.scope.signal) || "",
+    scopeName: (rec.scope && rec.scope.scope) || "",
+    members: rec.members || [],
+    keep: rec.keep,
+    confidence: rec.confidence || 0,
+    samples: rec.samples || 0,
+    selected: false,
+  };
+}
+
+// canRepick: only an equivalence cluster lets the operator choose which member
+// to keep (all members are 1:1). A determined card's keep is the key — dropping
+// it instead of the determined attr would lose information, so it is fixed.
+function canRepick(card) {
+  return card.kind === "equivalent-cluster";
+}
+
+// dropFor returns the members a card would collapse away given its kept member.
+function dropFor(card) {
+  return (card.members || []).filter((m) => m !== card.keep);
+}
+
+// collapsePlan tallies the opted-in cards: how many clusters and how many
+// attributes they would drop. Pure, so the self-check can exercise it.
+function collapsePlan(cards) {
+  let clusters = 0;
+  let dropAttrs = 0;
+  for (const c of cards) {
+    if (!c.selected) continue;
+    clusters += 1;
+    dropAttrs += dropFor(c).length;
+  }
+  return { clusters, dropAttrs };
+}
+
 function downloadText(name, content) {
   const blob = new Blob([content], { type: "text/yaml" });
   const url = URL.createObjectURL(blob);
@@ -1334,6 +1384,126 @@ function PipelinePanel() {
   `;
 }
 
+// CollapseCard renders one advisory cluster-grouped collapse recommendation:
+// "keep one of {members}, drop the rest". It is opt-in (the checkbox) and never
+// auto-enforced. For an equivalence cluster the operator can re-pick which
+// member to keep; a determined card's keep is the key and is fixed.
+function CollapseCard({ card, onUpdate }) {
+  const badge = COLLAPSE_KIND_BADGE[card.kind] || "";
+  const drop = dropFor(card);
+  const pct = Math.round((card.confidence || 0) * 100);
+  return html`
+    <div class=${"bld-check-card bld-collapse-card" + (card.selected ? " selected" : "")}>
+      <div class="bld-check-head">
+        <label class="bld-check">
+          <input type="checkbox" checked=${card.selected} onChange=${(e) => onUpdate({ ...card, selected: e.target.checked })} />
+          <span>Apply collapse</span>
+        </label>
+        <span class=${"badge " + badge} title="collapse recommendation kind">${card.kind}</span>
+        ${card.signal ? html`<span class="badge" title="signal">${card.signal}</span>` : null}
+        ${card.scopeName ? html`<span class="bld-muted">${card.scopeName}</span>` : null}
+        <span class="bld-collapse-meta bld-muted" title="weakest supporting confidence · smallest co-present sample count">
+          ${pct}% conf · ${card.samples.toLocaleString()} samples
+        </span>
+      </div>
+      <p class="bld-muted">
+        ${canRepick(card)
+          ? html`These <strong>${card.members.length}</strong> attributes are 1:1 — keep one, drop the rest.`
+          : html`<code>${drop[0]}</code> is a function of <code>${card.keep}</code> — keep the key, drop the redundant attribute.`}
+      </p>
+      <div class="bld-collapse-keep">
+        <span class="bld-muted">Keep</span>
+        ${canRepick(card)
+          ? html`
+              <select value=${card.keep} onChange=${(e) => onUpdate({ ...card, keep: e.target.value })} aria-label="attribute to keep">
+                ${card.members.map((m) => html`<option value=${m} key=${m} selected=${m === card.keep}>${m}</option>`)}
+              </select>
+            `
+          : html`<code>${card.keep}</code>`}
+      </div>
+      <div class="bld-collapse-drop">
+        <span class="bld-muted">Drop</span>
+        ${drop.length ? drop.map((m) => html`<code class="bld-drop-chip" key=${m}>${m}</code>`) : html`<span class="bld-muted">—</span>`}
+      </div>
+    </div>
+  `;
+}
+
+// CollapsePanel is the WS1/WS3 collapse-recommendation surface. It loads the
+// advisory cluster cards produced by the live FD detector
+// (/api/v1/collapse-candidates), lets the operator opt into a collapse and pick
+// which member of an equivalence cluster to keep, and tallies the plan. Purely
+// advisory — there is no enforcement here; it surfaces redundancy the
+// per-attribute WS3 heuristics cannot see.
+function CollapsePanel() {
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [gated, setGated] = useState(false);
+  const [cards, setCards] = useState([]);
+  const [summary, setSummary] = useState({});
+  const [dropTotal, setDropTotal] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/v1/collapse-candidates")
+      .then(async (r) => {
+        if (cancelled) return;
+        if (r.status === 503) {
+          setGated(true);
+          setLoading(false);
+          return;
+        }
+        if (!r.ok) throw new Error(r.status + " " + r.statusText);
+        const data = await r.json();
+        setCards((data.recommendations || []).map(collapseToCard));
+        setSummary(data.summary || {});
+        setDropTotal(data.drop_total || 0);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(err.message);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const update = (i, c) => setCards(cards.map((x, j) => (j === i ? c : x)));
+  const plan = collapsePlan(cards);
+
+  if (loading) return html`<p class="bld-muted">Loading collapse recommendations…</p>`;
+  if (gated)
+    return html`<p class="bld-muted">The collapse detector isn't running. It observes live traffic for redundant
+      (functionally-dependent) attribute groups; send telemetry through the proxy, then reopen this tab.</p>`;
+  if (loadError) return html`<p class="bld-error">Could not load collapse recommendations: ${loadError}</p>`;
+
+  return html`
+    <div class="bld-checks">
+      <p class="bld-muted">
+        Attribute groups that carry the <strong>same information</strong> — observed over live traffic by the
+        functional-dependency detector. Collapsing a group keeps one attribute and drops the rest, cutting cardinality
+        with no loss. These are <strong>advisory</strong>: opt in per group, nothing is auto-enforced.
+      </p>
+      ${cards.length === 0
+        ? html`<p class="bld-muted">No collapsible groups found yet.</p>`
+        : html`
+            <div class="bld-pipe-summary bld-muted">
+              ${plan.clusters} of ${cards.length} group(s) selected · would drop ${plan.dropAttrs} attribute(s)
+              ${Object.keys(summary).length
+                ? html` · ${Object.entries(summary).map(([k, n]) => html`<span key=${k} class="bld-pipe-tally">${k}: ${n}</span>`)}`
+                : null}
+              ${dropTotal ? html`<span class="bld-pipe-tally">${dropTotal} droppable</span>` : null}
+            </div>
+            <div class="bld-check-list">
+              ${cards.map((c, i) => html`<${CollapseCard} key=${c.key} card=${c} onUpdate=${(x) => update(i, x)} />`)}
+            </div>
+          `}
+    </div>
+  `;
+}
+
 function Builder() {
   const [loading, setLoading] = useState(true);
   const [seedError, setSeedError] = useState("");
@@ -1527,9 +1697,12 @@ function Builder() {
         <button class=${"bld-subtab" + (tab === "checks" ? " active" : "")} role="tab" aria-selected=${tab === "checks"} onClick=${() => setTab("checks")}>Checks</button>
         <button class=${"bld-subtab" + (tab === "config" ? " active" : "")} role="tab" aria-selected=${tab === "config"} onClick=${() => setTab("config")}>Config</button>
         <button class=${"bld-subtab" + (tab === "pipeline" ? " active" : "")} role="tab" aria-selected=${tab === "pipeline"} onClick=${() => setTab("pipeline")}>Pipeline</button>
+        <button class=${"bld-subtab" + (tab === "collapse" ? " active" : "")} role="tab" aria-selected=${tab === "collapse"} onClick=${() => setTab("collapse")}>Collapse</button>
       </div>
       ${tab === "pipeline"
         ? html`<${PipelinePanel} />`
+        : tab === "collapse"
+        ? html`<${CollapsePanel} />`
         : html`
             <${ManifestForm} manifest=${manifest} setManifest=${setManifest} />
             ${tab === "definitions"
@@ -1563,3 +1736,4 @@ export function mount(container) {
 // browser island, which only calls mount().
 export { bucketOf, attrOf, categoryOf, quickFixOf };
 export { stepCategory, cardMeter, humanizeCount };
+export { collapseToCard, canRepick, dropFor, collapsePlan };

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
+	"github.com/henrikrexed/semconv-proxy/internal/collapse"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
 	"github.com/henrikrexed/semconv-proxy/internal/metrics"
 )
@@ -22,6 +23,14 @@ type WorkerPool struct {
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
 	processed atomic.Int64
+
+	// collapse is the optional live FD/collapse candidate tracker (ISI-8570).
+	// It is observe-only and nil unless enabled, so the hot path pays nothing
+	// when the feature is off. collapseSample throttles the (comparatively
+	// expensive) re-parse-to-records step to 1 of every N tasks.
+	collapse       *collapse.Tracker
+	collapseSample int64
+	collapseSeen   atomic.Int64
 }
 
 func NewWorkerPool(workers int, tasks <-chan *AnalysisTask, dict *dictionary.Dictionary) *WorkerPool {
@@ -37,6 +46,18 @@ func NewWorkerPoolWithMetrics(workers int, tasks <-chan *AnalysisTask, dict *dic
 		m:         m,
 		extractor: extractor,
 	}
+}
+
+// SetCollapseTracker enables observe-only FD/collapse candidate tracking on the
+// hot path. sample ≥ 1 feeds 1 of every `sample` tasks to the tracker (<1 is
+// treated as 1). Passing a nil tracker leaves the feature off. Call before
+// Start.
+func (wp *WorkerPool) SetCollapseTracker(t *collapse.Tracker, sample int) {
+	wp.collapse = t
+	if sample < 1 {
+		sample = 1
+	}
+	wp.collapseSample = int64(sample)
 }
 
 func (wp *WorkerPool) Start(ctx context.Context) {
@@ -104,6 +125,17 @@ func (wp *WorkerPool) processTask(task *AnalysisTask) {
 			if attr.Value != "" {
 				wp.tracker.TrackValue(attr.Name, attr.Value)
 			}
+		}
+	}
+
+	// Observe-only FD/collapse tracking. Runs AFTER the cardinality update so
+	// the high-card gate reflects this task too. Gated behind task-level
+	// sampling because it re-parses the payload into per-record tuples (the
+	// per-name extraction above discards co-occurrence, which the FD test
+	// needs). Needs the cardinality tracker for the high-card predicate.
+	if wp.collapse != nil && wp.tracker != nil {
+		if n := wp.collapseSeen.Add(1); wp.collapseSample <= 1 || n%wp.collapseSample == 0 {
+			wp.observeCollapse(task)
 		}
 	}
 

@@ -12,6 +12,7 @@ import (
 	"github.com/henrikrexed/semconv-proxy/internal/analysis"
 	"github.com/henrikrexed/semconv-proxy/internal/api"
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
+	"github.com/henrikrexed/semconv-proxy/internal/collapse"
 	"github.com/henrikrexed/semconv-proxy/internal/config"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
 	"github.com/henrikrexed/semconv-proxy/internal/drift"
@@ -62,6 +63,11 @@ func main() {
 	cmd.Flags().IntVar(&cfg.DriftBufferSize, "drift-buffer-size", cfg.DriftBufferSize, "drift event ring buffer capacity")
 	cmd.Flags().Int64Var(&cfg.SuggestHighCardThreshold, "suggest-high-card-threshold", cfg.SuggestHighCardThreshold, "absolute cardinality at which the suggestion engine flags an attribute as high-cardinality")
 	cmd.Flags().Float64Var(&cfg.SuggestHighCardUtil, "suggest-high-card-util", cfg.SuggestHighCardUtil, "fraction (0..1) of the per-attribute cap at which the suggestion engine flags high cardinality")
+	cmd.Flags().BoolVar(&cfg.CollapseTracking, "collapse-tracking", cfg.CollapseTracking, "enable the observe-only live FD/collapse candidate tracker")
+	cmd.Flags().IntVar(&cfg.CollapseSampleEvery, "collapse-sample-every", cfg.CollapseSampleEvery, "feed 1 of every N tasks to the collapse tracker (>=1)")
+	cmd.Flags().Int64Var(&cfg.CollapseHighCardThreshold, "collapse-high-card-threshold", cfg.CollapseHighCardThreshold, "cardinality at which an attribute is eligible for collapse pairing")
+	cmd.Flags().IntVar(&cfg.CollapseMaxScopes, "collapse-max-scopes", cfg.CollapseMaxScopes, "max distinct (signal,scope) buckets the collapse tracker holds")
+	cmd.Flags().IntVar(&cfg.CollapseMaxPairs, "collapse-max-pairs", cfg.CollapseMaxPairs, "global cap on attribute pairs the collapse tracker sketches")
 	cmd.Flags().BoolVar(&cfg.BackendInsecure, "backend-insecure", cfg.BackendInsecure, "use insecure connection for backend")
 
 	// Precedence (lowest to highest): defaults < config file < env < explicit flags,
@@ -170,6 +176,23 @@ func run(cmd *cobra.Command, args []string) error {
 	ringBuf := analysis.NewRingBuffer(cfg.RingBufferSize)
 	extractor := analysis.NewExtractor()
 	workerPool := analysis.NewWorkerPoolWithMetrics(cfg.WorkerCount, ringBuf.Channel(), dict, tracker, m, extractor)
+
+	// Observe-only live FD/collapse candidate tracker (ISI-8570). Off unless
+	// enabled; when on it feeds sampled records from the hot path and serves the
+	// advisory cluster-grouped recommendations at /api/v1/collapse-candidates.
+	var collapseTracker *collapse.Tracker
+	if cfg.CollapseTracking {
+		collapseTracker = collapse.NewTracker(collapse.Config{
+			HighCardinalityThreshold: cfg.CollapseHighCardThreshold,
+		}, cfg.CollapseMaxScopes, cfg.CollapseMaxPairs)
+		workerPool.SetCollapseTracker(collapseTracker, cfg.CollapseSampleEvery)
+		logger.Info("collapse tracking enabled",
+			"sample_every", cfg.CollapseSampleEvery,
+			"high_card_threshold", cfg.CollapseHighCardThreshold,
+			"max_scopes", cfg.CollapseMaxScopes,
+			"max_pairs", cfg.CollapseMaxPairs)
+	}
+
 	workerPool.Start(ctx)
 
 	fwd := exporter.NewWithMetrics(cfg.BackendEndpoint, cfg.BackendInsecure, logger, m)
@@ -214,6 +237,9 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	apiServer := api.NewServer(cfg.APIPort, dict, tracker, weaverExporter, logger, healthAgg, registry, m)
+	if collapseTracker != nil {
+		apiServer.SetCollapse(collapseTracker)
+	}
 
 	// The drift engine reuses the API server's loaded registry so the embedded
 	// snapshot isn't parsed twice. It is nil-safe when the registry failed to load.
