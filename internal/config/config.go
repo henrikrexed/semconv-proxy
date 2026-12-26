@@ -37,6 +37,15 @@ type Config struct {
 	SuggestHighCardThreshold int64   `mapstructure:"suggest-high-card-threshold"`
 	SuggestHighCardUtil      float64 `mapstructure:"suggest-high-card-util"`
 
+	// CollapseTracking enables the observe-only live FD/collapse candidate
+	// tracker (ISI-8570) on the extraction hot path. Off by default: it adds a
+	// bounded re-parse per sampled task and holds HLL sketches in memory.
+	CollapseTracking          bool  `mapstructure:"collapse-tracking"`
+	CollapseSampleEvery       int   `mapstructure:"collapse-sample-every"`
+	CollapseHighCardThreshold int64 `mapstructure:"collapse-high-card-threshold"`
+	CollapseMaxScopes         int   `mapstructure:"collapse-max-scopes"`
+	CollapseMaxPairs          int   `mapstructure:"collapse-max-pairs"`
+
 	BackendInsecure bool `mapstructure:"backend-insecure"`
 
 	Enforcement EnforcementConfig `mapstructure:"enforcement"`
@@ -96,6 +105,12 @@ func Default() *Config {
 
 		SuggestHighCardThreshold: 1000,
 		SuggestHighCardUtil:      0.8,
+
+		CollapseTracking:          false,
+		CollapseSampleEvery:       1,
+		CollapseHighCardThreshold: 100,
+		CollapseMaxScopes:         64,
+		CollapseMaxPairs:          1024,
 
 		BackendInsecure: true,
 		Enforcement: EnforcementConfig{
