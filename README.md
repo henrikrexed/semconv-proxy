@@ -157,6 +157,35 @@ All endpoints are served on the API port (`:8080`). See the [API reference](http
 
 Each use case has a dedicated walkthrough with diagrams and code in the [Use Cases section](https://henrikrexed.github.io/semconv-proxy/use-cases/).
 
+## What the phase proves
+
+The full SemConv Proxy phase is pinned by a single hermetic, CI-runnable
+acceptance suite that stands the real stack up end-to-end — OTLP receiver →
+opt-in enforcement engine → forwarder → backend — with the real cardinality and
+sensitive-data policies and the real analysis extractor. Each test maps 1:1 to an
+acceptance criterion:
+
+- **Live dictionary** — an attribute on live traffic surfaces in `GET /api/v1/dictionary` (what the GUI renders).
+- **Weaver pipeline** — a pipeline is configured (`POST /api/v1/builder/pipeline`) and validated in-proxy (`POST /api/v1/builder/validate`, or the documented `503 WEAVER_UNAVAILABLE` when the Weaver binary is absent).
+- **Cardinality governed** — a high-cardinality attribute is dropped before the backend and counted in `semconv_proxy_enforcement_actions_total`.
+- **PII governed** — a PII-bearing log is redacted before the backend and counted in `semconv_proxy_sensitive_detections_total`.
+- **Transparent by default** — with no enforcer installed, every signal (PII and high-cardinality included) is forwarded unmodified: fail-open by construction.
+
+A hot-path load test guards the enforcement budget: the measured pass-path p99 is
+**≈ 11 µs** at **≈ 1M evaluations/s** — roughly **90× under** the WS0 design
+target of p99 ≤ 1 ms.
+
+### Run the acceptance suite
+
+```bash
+go test ./tests/integration/ -run TestAcceptance        # the 5 criteria + the budget gate
+go test ./tests/integration/ -run TestAcceptance -v      # with per-criterion logs
+```
+
+The suite is hermetic (no containers, no network) and runs green in CI.
+
+Full walkthrough: [Acceptance / End-to-end](https://henrikrexed.github.io/semconv-proxy/architecture/acceptance/).
+
 ## Project Structure
 
 ```
