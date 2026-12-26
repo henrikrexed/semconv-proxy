@@ -184,18 +184,31 @@ func run(cmd *cobra.Command, args []string) error {
 			Action:        enforcement.CardinalityAction(cfg.Enforcement.Cardinality.Action),
 			SampleRate:    cfg.Enforcement.Cardinality.SampleRate,
 		})
+		// Cardinality first (drop/sample short-circuits a rogue signal); then the
+		// WS4b sensitive-data policy redacts/drops PII/secret/token matches in any
+		// signal cardinality lets through.
+		policies := []enforcement.Policy{cardPolicy}
+		sensitiveEnabled := cfg.Enforcement.SensitiveData.Enabled
+		if sensitiveEnabled {
+			rules, err := enforcement.BuildRules(cfg.Enforcement.SensitiveData.Actions, cfg.Enforcement.SensitiveData.Disabled)
+			if err != nil {
+				return fmt.Errorf("enforcement: sensitive-data rules: %w", err)
+			}
+			policies = append(policies, enforcement.NewSensitivePolicy(rules, m))
+		}
 		engine := enforcement.NewEngine(enforcement.Options{
 			Enabled:      true,
 			Mode:         enforcement.Mode(cfg.Enforcement.Mode),
 			FailOpen:     cfg.Enforcement.FailOpen,
 			Timeout:      cfg.Enforcement.Timeout,
 			MaxBodyBytes: cfg.Enforcement.MaxBodyBytes,
-		}, enforcementExtractor{extractor}, []enforcement.Policy{cardPolicy}, m, logger)
+		}, enforcementExtractor{extractor}, policies, m, logger)
 		recv.SetEnforcer(engine)
 		logger.Info("enforcement stage enabled",
 			"mode", cfg.Enforcement.Mode,
 			"fail_open", cfg.Enforcement.FailOpen,
 			"cardinality_action", cfg.Enforcement.Cardinality.Action,
+			"sensitive_data", sensitiveEnabled,
 			"healthy", engine.Healthy(),
 		)
 	}

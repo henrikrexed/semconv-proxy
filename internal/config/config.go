@@ -46,12 +46,13 @@ type Config struct {
 // docs/architecture/enforcement-stage.md). Enabled defaults to false so the
 // proxy stays byte-for-byte transparent for observation-only users.
 type EnforcementConfig struct {
-	Enabled      bool                         `mapstructure:"enabled"`
-	Mode         string                       `mapstructure:"mode"`           // observe | enforce
-	FailOpen     bool                         `mapstructure:"fail-open"`      // default true
-	Timeout      time.Duration                `mapstructure:"timeout"`        // per-signal eval deadline (backstop)
-	MaxBodyBytes int                          `mapstructure:"max-body-bytes"` // 0 = no limit
-	Cardinality  CardinalityEnforcementConfig `mapstructure:"cardinality"`
+	Enabled       bool                           `mapstructure:"enabled"`
+	Mode          string                         `mapstructure:"mode"`           // observe | enforce
+	FailOpen      bool                           `mapstructure:"fail-open"`      // default true
+	Timeout       time.Duration                  `mapstructure:"timeout"`        // per-signal eval deadline (backstop)
+	MaxBodyBytes  int                            `mapstructure:"max-body-bytes"` // 0 = no limit
+	Cardinality   CardinalityEnforcementConfig   `mapstructure:"cardinality"`
+	SensitiveData SensitiveDataEnforcementConfig `mapstructure:"sensitive-data"`
 }
 
 // CardinalityEnforcementConfig configures the WS4a cardinality policy.
@@ -60,6 +61,17 @@ type CardinalityEnforcementConfig struct {
 	DefaultBudget int64            `mapstructure:"default-budget"` // 0 = only explicitly-budgeted attrs
 	SampleRate    float64          `mapstructure:"sample-rate"`    // fraction of rogue values to keep (sample action)
 	Budgets       map[string]int64 `mapstructure:"budgets"`        // per-attribute distinct-value budgets
+}
+
+// SensitiveDataEnforcementConfig configures the WS4b PII/secret/token policy.
+// The built-in rule set (email, credit card, SSN, AWS key, PEM key, JWT, bearer)
+// is always the starting point and every rule defaults to report (detect-only).
+// Actions promotes a rule to redact or block; Disabled turns rules off. Opt-in
+// per rule keeps false-positive blast radius small (ISI-8513).
+type SensitiveDataEnforcementConfig struct {
+	Enabled  bool              `mapstructure:"enabled"`  // register the policy at all
+	Actions  map[string]string `mapstructure:"actions"`  // rule id -> report|redact|block
+	Disabled []string          `mapstructure:"disabled"` // rule ids to disable
 }
 
 func Default() *Config {
@@ -151,6 +163,13 @@ func (e *EnforcementConfig) validate() error {
 	if r := e.Cardinality.SampleRate; r < 0 || r > 1 {
 		return fmt.Errorf("config: enforcement.cardinality.sample-rate must be in [0,1], got %v", r)
 	}
+	for id, act := range e.SensitiveData.Actions {
+		switch act {
+		case "report", "redact", "block":
+		default:
+			return fmt.Errorf("config: enforcement.sensitive-data.actions[%q] must be report, redact, or block, got %q", id, act)
+		}
+	}
 	return nil
 }
 
@@ -215,6 +234,7 @@ var envKeys = map[string]string{
 	"SEMCONV_PROXY_ENFORCEMENT_FAIL_OPEN":                  "enforcement.fail-open",
 	"SEMCONV_PROXY_ENFORCEMENT_TIMEOUT":                    "enforcement.timeout",
 	"SEMCONV_PROXY_ENFORCEMENT_MAX_BODY_BYTES":             "enforcement.max-body-bytes",
+	"SEMCONV_PROXY_ENFORCEMENT_SENSITIVE_DATA_ENABLED":     "enforcement.sensitive-data.enabled",
 	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_ACTION":         "enforcement.cardinality.action",
 	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_DEFAULT_BUDGET": "enforcement.cardinality.default-budget",
 	"SEMCONV_PROXY_ENFORCEMENT_CARDINALITY_SAMPLE_RATE":    "enforcement.cardinality.sample-rate",
