@@ -77,6 +77,8 @@ nav:
       - Data Flow: architecture/data-flow.md
       - Components: architecture/components.md
       - Telemetry Pipeline Integration: architecture/pipeline-integration.md
+      - 'Enforcement Stage (design)': architecture/enforcement-stage.md
+      - 'Cardinality Enforcement (WS4a)': architecture/cardinality-enforcement.md
   - Use Cases:
       - use-cases/index.md
       - Semantic Convention Discovery: use-cases/semantic-discovery.md

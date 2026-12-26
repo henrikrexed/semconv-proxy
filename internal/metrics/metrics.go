@@ -31,6 +31,10 @@ type Metrics struct {
 
 	DriftEvents     *prometheus.CounterVec
 	DriftScansTotal prometheus.Counter
+
+	EnforcementActions      *prometheus.CounterVec
+	EnforcementEvalDuration *prometheus.HistogramVec
+	EnforcementHealthy      prometheus.Gauge
 }
 
 // RecordDriftEvent increments the per-type drift event counter. Safe on a nil
@@ -48,6 +52,42 @@ func (m *Metrics) RecordDriftScan() {
 		return
 	}
 	m.DriftScansTotal.Inc()
+}
+
+// RecordEnforcementAction increments the enforcement action counter. The mode
+// label distinguishes dry-run (observe) from applied (enforce). Safe on a nil
+// receiver so hot-path callers need not guard.
+func (m *Metrics) RecordEnforcementAction(signalType, action, policy, mode string) {
+	if m == nil || m.EnforcementActions == nil {
+		return
+	}
+	if policy == "" {
+		policy = "none"
+	}
+	m.EnforcementActions.WithLabelValues(signalType, action, policy, mode).Inc()
+}
+
+// ObserveEnforcementEval records the per-signal enforcement evaluation latency,
+// the data source for the WS0 latency budget guard. Safe on a nil receiver.
+func (m *Metrics) ObserveEnforcementEval(signalType string, seconds float64) {
+	if m == nil || m.EnforcementEvalDuration == nil {
+		return
+	}
+	m.EnforcementEvalDuration.WithLabelValues(signalType).Observe(seconds)
+}
+
+// SetEnforcementHealthy sets the health gauge to 1 (policy set loaded and
+// evaluable) or 0 (degraded — governance blind, delivery unaffected). Safe on a
+// nil receiver.
+func (m *Metrics) SetEnforcementHealthy(healthy bool) {
+	if m == nil || m.EnforcementHealthy == nil {
+		return
+	}
+	v := 0.0
+	if healthy {
+		v = 1.0
+	}
+	m.EnforcementHealthy.Set(v)
 }
 
 func New(registry *prometheus.Registry) *Metrics {
@@ -155,6 +195,23 @@ func New(registry *prometheus.Registry) *Metrics {
 			Namespace: ns,
 			Name:      "drift_scans_total",
 			Help:      "Total drift-engine scans performed",
+		}),
+
+		EnforcementActions: factory.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns,
+			Name:      "enforcement_actions_total",
+			Help:      "Enforcement actions taken, by signal type, action (pass/dropped/sampled/redacted/fail_open/error), policy, and mode (observe/enforce)",
+		}, []string{"signal_type", "action", "policy", "mode"}),
+		EnforcementEvalDuration: factory.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: ns,
+			Name:      "enforcement_eval_duration_seconds",
+			Help:      "Enforcement evaluation duration on the hot path, by signal type",
+			Buckets:   []float64{0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05},
+		}, []string{"signal_type"}),
+		EnforcementHealthy: factory.NewGauge(prometheus.GaugeOpts{
+			Namespace: ns,
+			Name:      "enforcement_healthy",
+			Help:      "1 when the enforcement policy set is loaded and evaluable, 0 when degraded (governance blind; delivery unaffected)",
 		}),
 	}
 }
