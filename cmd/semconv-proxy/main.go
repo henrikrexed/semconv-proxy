@@ -11,6 +11,7 @@ import (
 
 	"github.com/henrikrexed/semconv-proxy/internal/analysis"
 	"github.com/henrikrexed/semconv-proxy/internal/api"
+	"github.com/henrikrexed/semconv-proxy/internal/assist"
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
 	"github.com/henrikrexed/semconv-proxy/internal/collapse"
 	"github.com/henrikrexed/semconv-proxy/internal/config"
@@ -69,6 +70,12 @@ func main() {
 	cmd.Flags().IntVar(&cfg.CollapseMaxScopes, "collapse-max-scopes", cfg.CollapseMaxScopes, "max distinct (signal,scope) buckets the collapse tracker holds")
 	cmd.Flags().IntVar(&cfg.CollapseMaxPairs, "collapse-max-pairs", cfg.CollapseMaxPairs, "global cap on attribute pairs the collapse tracker sketches")
 	cmd.Flags().BoolVar(&cfg.BackendInsecure, "backend-insecure", cfg.BackendInsecure, "use insecure connection for backend")
+	cmd.Flags().BoolVar(&cfg.Assist.Enabled, "assist-enabled", cfg.Assist.Enabled, "enable the opt-in LLM-assisted pipeline draft endpoint (POST /api/v1/builder/assist)")
+	cmd.Flags().StringVar(&cfg.Assist.Endpoint, "assist-endpoint", cfg.Assist.Endpoint, "BYO OpenAI-compatible chat/completions endpoint for assist")
+	cmd.Flags().StringVar(&cfg.Assist.Model, "assist-model", cfg.Assist.Model, "model name passed to the assist endpoint")
+	cmd.Flags().StringVar(&cfg.Assist.APIKeyEnv, "assist-api-key-env", cfg.Assist.APIKeyEnv, "name of the env var holding the assist endpoint API key")
+	cmd.Flags().DurationVar(&cfg.Assist.Timeout, "assist-timeout", cfg.Assist.Timeout, "per-request timeout for an assist LLM call")
+	cmd.Flags().IntVar(&cfg.Assist.MaxContextAttrs, "assist-max-context-attrs", cfg.Assist.MaxContextAttrs, "max observed attributes (metadata only) included in an assist prompt")
 
 	// Precedence (lowest to highest): defaults < config file < env < explicit flags,
 	// matching docs/getting-started/configuration.md. cobra has already written flag
@@ -256,6 +263,36 @@ func run(cmd *cobra.Command, args []string) error {
 		PerAttrCap:               cfg.PerAttrCap,
 	})
 	apiServer.SetSuggest(suggestEngine)
+
+	// WS2-ML LLM-assisted pipeline drafts (ISI-8517). Off by default: only wired
+	// when an operator opts in and points it at a bring-your-own endpoint. The
+	// intent is PII-redacted through the same WS4b sensitive-data ruleset before it
+	// leaves the process; prompts carry metadata-only attribute context (no values);
+	// the draft is validated against the observed conventions before any config is
+	// emitted. Control-plane only — never on the data-plane hot path.
+	if cfg.Assist.Enabled {
+		redactRules, err := enforcement.BuildRules(nil, nil)
+		if err != nil {
+			return fmt.Errorf("assist: build redaction rules: %w", err)
+		}
+		apiKey := os.Getenv(cfg.Assist.APIKeyEnv)
+		proposer := assist.NewHTTPProposer(cfg.Assist.Endpoint, cfg.Assist.Model, apiKey, cfg.Assist.Timeout, cfg.Assist.MaxTokens)
+		assistEngine := assist.NewEngine(assist.Options{
+			Dict:            dict,
+			Tracker:         tracker,
+			Proposer:        proposer,
+			Redactor:        assist.NewDetectorRedactor(enforcement.NewDetector(redactRules)),
+			MaxContextAttrs: cfg.Assist.MaxContextAttrs,
+			MaxSteps:        cfg.Assist.MaxSteps,
+		})
+		apiServer.SetAssist(assistEngine)
+		logger.Info("LLM assist enabled",
+			"endpoint", cfg.Assist.Endpoint,
+			"model", cfg.Assist.Model,
+			"api_key_present", apiKey != "",
+			"max_context_attrs", cfg.Assist.MaxContextAttrs,
+		)
+	}
 
 	coordinator := lifecycle.NewCoordinator(logger, cfg.ShutdownTimeout)
 

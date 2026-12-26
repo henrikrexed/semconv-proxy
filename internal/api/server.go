@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/henrikrexed/semconv-proxy/internal/assist"
 	"github.com/henrikrexed/semconv-proxy/internal/cardinality"
 	"github.com/henrikrexed/semconv-proxy/internal/collapse"
 	"github.com/henrikrexed/semconv-proxy/internal/dictionary"
@@ -34,6 +35,7 @@ type Server struct {
 	drift      *drift.Engine
 	suggest    *suggest.Engine
 	collapse   CollapseProvider
+	assist     AssistProvider
 	ready      bool
 
 	// weaverBin is the resolved weaver binary for the in-proxy validation loop,
@@ -89,6 +91,7 @@ func NewServer(port int, dict *dictionary.Dictionary, tracker *cardinality.Track
 	mux.HandleFunc("/api/v1/builder/export.zip", s.handleBuilderExportZip)
 	mux.HandleFunc("/api/v1/builder/pipeline", s.handleBuilderPipeline)
 	mux.HandleFunc("/api/v1/builder/validate", s.handleBuilderValidate)
+	mux.HandleFunc("/api/v1/builder/assist", s.handleBuilderAssist)
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
@@ -147,6 +150,21 @@ type CollapseProvider interface {
 // as the suggestions endpoint before the suggest engine is wired.
 func (s *Server) SetCollapse(p CollapseProvider) {
 	s.collapse = p
+}
+
+// AssistProvider turns a natural-language intent into a validated draft pipeline
+// (WS2-ML, ISI-8517). The assist.Engine implements it; the handler stays
+// source-agnostic so it can be tested against a fake. Leaving it unset makes
+// /builder/assist return 503 — the feature is off by default.
+// Implementations must be safe for concurrent use (handler reads from request
+// goroutines).
+type AssistProvider interface {
+	Assist(ctx context.Context, req assist.Request) (assist.Response, error)
+}
+
+// SetAssist wires the opt-in LLM assist engine the /builder/assist endpoint uses.
+func (s *Server) SetAssist(p AssistProvider) {
+	s.assist = p
 }
 
 func (s *Server) Start(ctx context.Context) error {
