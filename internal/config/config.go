@@ -39,7 +39,8 @@ type Config struct {
 
 	// CollapseTracking enables the observe-only live FD/collapse candidate
 	// tracker (ISI-8570) on the extraction hot path. Off by default: it adds a
-	// bounded re-parse per sampled task and holds HLL sketches in memory.
+	// bounded re-parse per sampled task and holds HLL sketches in memory
+	// (≈ CollapseMaxPairs × 3 × 2^14 B — ~24 MB at the 512 default).
 	CollapseTracking          bool  `mapstructure:"collapse-tracking"`
 	CollapseSampleEvery       int   `mapstructure:"collapse-sample-every"`
 	CollapseHighCardThreshold int64 `mapstructure:"collapse-high-card-threshold"`
@@ -110,7 +111,7 @@ func Default() *Config {
 		CollapseSampleEvery:       1,
 		CollapseHighCardThreshold: 100,
 		CollapseMaxScopes:         64,
-		CollapseMaxPairs:          1024,
+		CollapseMaxPairs:          512, // ~24MB worst-case at p=14; safe for blind opt-in
 
 		BackendInsecure: true,
 		Enforcement: EnforcementConfig{

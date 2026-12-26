@@ -130,8 +130,9 @@ func (s *Server) SetSuggest(engine *suggest.Engine) {
 
 // CollapseProvider supplies the current advisory cluster-grouped collapse
 // recommendations observed over live traffic. The live FD candidate tracker
-// (ISI-8571) implements this; the collapse-candidates handler stays
-// source-agnostic so the API + GUI can ship and be tested against any provider.
+// (ISI-8570, collapse.Tracker) implements this; the collapse-candidates handler
+// stays source-agnostic so the API + GUI can ship and be tested against any
+// provider.
 // Implementations must be safe for concurrent use — the handler reads from
 // request goroutines.
 type CollapseProvider interface {

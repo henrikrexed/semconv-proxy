@@ -24,11 +24,20 @@ import (
 //   - A global MaxPairs hard cap bounds total sketch memory; once reached, no
 //     new pairs are created (existing ones keep updating).
 //
-// ponytail: high-card membership is decided per record from the running global
-// estimate, so an attr's pairs only begin accumulating once it has crossed the
-// threshold — records seen before that are not retro-counted. For a long-lived
-// advisory stream this converges to steady state; the upgrade path is a warmup
-// buffer if early-window accuracy ever matters.
+// Two documented divergences from the batch Measure, both bounded (ISI-8573
+// review):
+//
+//   - ponytail (warmup, converges): high-card membership is decided per record
+//     from the running global estimate, so an attr's pairs only begin
+//     accumulating once it has crossed the threshold — records seen before that
+//     are not retro-counted. For a long-lived advisory stream this converges to
+//     steady state; the upgrade path is a warmup buffer if early-window accuracy
+//     ever matters.
+//   - per-scope cap (steady-state, does NOT converge): the per-scope attr cap is
+//     first-seen-wins, whereas batch Measure keeps the top-N by cardinality. In a
+//     scope with more than MaxCandidatesPerScope high-card attrs the tracked set
+//     can differ from batch permanently. >100 high-card attrs in one scope is
+//     unusual, so this is a rare-case note, not a correctness bug.
 type Tracker struct {
 	cfg       Config
 	maxScopes int
@@ -70,6 +79,10 @@ func (t *Tracker) HighCardThreshold() int64 { return t.cfg.HighCardinalityThresh
 // Observe folds one record into the running sketches. highCard reports whether
 // an attribute name is currently high-cardinality (nil ⇒ treat all as eligible,
 // used in tests). Safe for concurrent use.
+//
+// Empty attribute values are treated as absent (not paired). This is a minor
+// parity gap with batch Measure, which pairs on empty values too; so the
+// "classifies identically to batch" guarantee holds for non-empty-valued attrs.
 func (t *Tracker) Observe(rec Record, highCard func(string) bool) {
 	if t == nil {
 		return
@@ -166,7 +179,13 @@ func insertSorted(s []string, name string) []string {
 
 // Report snapshots the current sketches into the same Report shape Measure
 // produces. ws3Flagged nil ⇒ every candidate counts as novel. Safe for
-// concurrent use; it briefly blocks Observe while it reads the sketches.
+// concurrent use; it holds t.mu across the full buildCandidates scan (3×
+// HLL.Count per pair), so it briefly blocks sampled Observe for that window.
+// Since the collapse-candidates HTTP handler calls this from a request
+// goroutine, a high-frequency external poll couples to ingestion latency — fine
+// for an observe-only, sampled, default-OFF feature; revisit before wiring a
+// high-rate dashboard poll. (Lock-free snapshotting would require deep-copying
+// every sketch, trading the memory the bounds exist to save.)
 func (t *Tracker) Report(ws3Flagged map[string]bool) Report {
 	t.mu.Lock()
 	defer t.mu.Unlock()
